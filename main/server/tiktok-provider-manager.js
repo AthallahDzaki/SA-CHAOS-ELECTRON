@@ -142,7 +142,7 @@ export class TikTokProviderManager {
       connector,
       accessToken: auth.accessToken || null,
       boundTikTok: auth.tiktok_username || "",
-      apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+      apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
     });
 
     if (!result.allowed) {

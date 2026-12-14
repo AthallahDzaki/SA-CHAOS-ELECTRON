@@ -1,8 +1,12 @@
 import crypto from "crypto";
 
-// Bundled Ed25519 public key for verifying connect-tickets issued by SA-CHAOS Server API.
-// In production builds, override via CONNECT_TICKET_PUBLIC_KEY_PEM or replace with the matching deployment public key.
-let bundledPublicKeyPem = String(process.env.CONNECT_TICKET_PUBLIC_KEY_PEM || "").replace(/\\n/g, "\n").trim();
+// Bundled Ed25519 public key for verifying connect-tickets issued by SA-CHAOS Server API (https://api.sa-chaos.id).
+// Override via CONNECT_TICKET_PUBLIC_KEY_PEM if deploying to a custom API server.
+const DEFAULT_BUNDLED_PUBLIC_KEY_PEM =
+  "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAxTxB6s0buVai22vXWOylEBoUbib5PIQ39GdFRXsVycs=\n-----END PUBLIC KEY-----";
+let bundledPublicKeyPem = String(
+  process.env.CONNECT_TICKET_PUBLIC_KEY_PEM || DEFAULT_BUNDLED_PUBLIC_KEY_PEM
+).replace(/\\n/g, "\n").trim();
 
 export function setConnectTicketPublicKey(pem) {
   bundledPublicKeyPem = String(pem || "").replace(/\\n/g, "\n").trim();
@@ -148,7 +152,7 @@ export async function requestAndVerifyConnectTicket({
   connector = "indofinity",
   accessToken,
   boundTikTok = null,
-  apiBaseUrl = process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+  apiBaseUrl = process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
   publicKeyPem = bundledPublicKeyPem,
   fetchImpl = fetch,
   nowSec = Math.floor(Date.now() / 1000),
@@ -191,7 +195,7 @@ export async function requestAndVerifyConnectTicket({
     };
   }
 
-  const base = String(apiBaseUrl || "http://localhost:4000").replace(/\/+$/, "");
+  const base = String(apiBaseUrl || "https://api.sa-chaos.id").replace(/\/+$/, "");
   let res;
   try {
     const controller = new AbortController();

@@ -723,7 +723,7 @@ export class LocalConfigHandler {
       user: null,
       tiktok_username: null,
       accessToken: null,
-      apiBaseUrl: process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+      apiBaseUrl: process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
       syncedAt: null,
       lastConnectBlockError: null,
     };
@@ -5122,7 +5122,7 @@ export class LocalConfigHandler {
       connector,
       accessToken: this.authSession?.accessToken || null,
       boundTikTok: this.authSession?.tiktok_username || "",
-      apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+      apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
       publicKeyPem,
       fetchImpl,
       nowSec,
