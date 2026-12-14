@@ -11,6 +11,9 @@ import {
   getGlobalP2POrchestrator,
   probeP2PReadiness
 } from './server/p2p/index.js';
+import { pesLicenseService } from './pes/pesLicenseService.js';
+import { pesEngineService } from './pes/pesEngineService.js';
+import { getRegistrySnapshot } from './pes/pesRegistry.js';
 
 export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
   const resolvePort = () => (typeof getPort === 'function' ? getPort() : (getPort || 9001));
@@ -232,6 +235,163 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
     } catch (error) {
       return { status: 'error', message: error.message };
     }
+  });
+
+  // Repair WinNAT blocked ports (e.g. 55992) via UAC
+  ipcMain.handle('system:repair-winnat-ports', async () => {
+    try {
+      const { repairWinNATAndRetry } = await import('./server/index.js');
+      return await repairWinNATAndRetry();
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  });
+
+  // Get currently blocked connector ports
+  ipcMain.handle('system:get-failed-ports', async () => {
+    return global.failedConnectorPorts || [];
+  });
+
+  // ================= SA CHAOS PES SERIES IPC =================
+  const sendToRenderer = (channel, payload) => {
+    const win = global.mainWindowInstance || mainWindow;
+    if (win && !win.isDestroyed() && win.webContents) {
+      win.webContents.send(channel, payload);
+    }
+  };
+
+  pesLicenseService.removeAllListeners('changed');
+  pesLicenseService.on('changed', (licenseState) => {
+    sendToRenderer('pes:license-changed', licenseState);
+  });
+
+  pesEngineService.removeAllListeners('state');
+  pesEngineService.removeAllListeners('status');
+  pesEngineService.removeAllListeners('timers');
+  pesEngineService.removeAllListeners('reload');
+  pesEngineService.removeAllListeners('log');
+
+  pesEngineService.on('state', (engineState) => {
+    sendToRenderer('pes:engine-state-changed', engineState);
+  });
+  pesEngineService.on('status', (status) => {
+    sendToRenderer('pes:status-changed', status);
+  });
+  pesEngineService.on('timers', (timers) => {
+    sendToRenderer('pes:timers-updated', timers);
+  });
+  pesEngineService.on('reload', (reloadStatus) => {
+    sendToRenderer('pes:reload-status', reloadStatus);
+  });
+  pesEngineService.on('log', (entry) => {
+    sendToRenderer('pes:log', entry);
+  });
+
+  ipcMain.handle('pes:get-registry', async () => {
+    return { ok: true, registry: getRegistrySnapshot() };
+  });
+
+  ipcMain.handle('pes:get-hwid', async (_event, forceRefresh = false) => {
+    return { ok: true, ...pesLicenseService.getHwidInfo(Boolean(forceRefresh)) };
+  });
+
+  ipcMain.handle('pes:get-license-state', async () => {
+    return { ok: true, license: pesLicenseService.getState() };
+  });
+
+  ipcMain.handle('pes:verify-login', async (_event, payload) => {
+    const owner = typeof payload === 'string' ? payload : payload?.owner;
+    return await pesLicenseService.verifyLogin(owner);
+  });
+
+  ipcMain.handle('pes:verify-product', async (_event, payload) => {
+    return await pesLicenseService.verifyProduct(payload?.productId || payload?.product, payload?.owner);
+  });
+
+  ipcMain.handle('pes:logout', async () => {
+    await pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 250 });
+    return { ok: true, license: pesLicenseService.logout() };
+  });
+
+  ipcMain.handle('pes:get-engine-state', async () => {
+    return {
+      ok: true,
+      engine: pesEngineService.getState(),
+      license: pesLicenseService.getState(),
+    };
+  });
+
+  ipcMain.handle('pes:start-product', async (_event, payload) => {
+    const productId = typeof payload === 'string' ? payload : payload?.productId;
+    const skipSpawnIfMissing = Boolean(payload?.skipSpawnIfMissing);
+    const forceRestart = Boolean(payload?.forceRestart);
+    return await pesEngineService.startProduct(productId, { skipSpawnIfMissing, forceRestart });
+  });
+
+  ipcMain.handle('pes:stop-sidecar', async () => {
+    return await pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 500 });
+  });
+
+  ipcMain.handle('pes:download-sidecar', async (_event, payload) => {
+    const productId = typeof payload === 'string' ? payload : payload?.productId;
+    const forceDownload = Boolean(payload?.forceDownload);
+    return await pesEngineService.ensureSidecarBinary(productId, { forceDownload });
+  });
+
+  ipcMain.handle('pes:send-effect', async (_event, payload) => {
+    return pesEngineService.sendEffect(payload || {});
+  });
+
+  ipcMain.handle('pes:cancel-timer', async (_event, group) => {
+    return pesEngineService.cancelTimer(typeof group === 'string' ? group : group?.group);
+  });
+
+  ipcMain.handle('pes:clear-timers', async () => {
+    return pesEngineService.clearTimers();
+  });
+
+  ipcMain.handle('pes:set-game-path', async (_event, payload) => {
+    return pesEngineService.setGamePath(payload?.productId, payload?.path);
+  });
+
+  ipcMain.handle('pes:reload-game', async (_event, payload) => {
+    return pesEngineService.reloadGame(typeof payload === 'string' ? payload : payload?.path);
+  });
+
+  ipcMain.handle('pes:launch-game', async (_event, payload) => {
+    const productId = typeof payload === 'string' ? payload : payload?.productId;
+    return await pesEngineService.launchGame(productId);
+  });
+
+  ipcMain.handle('pes:set-sidecar-dir', async (_event, dirPath) => {
+    return { ok: true, engine: pesEngineService.setSidecarDir(dirPath) };
+  });
+
+  ipcMain.handle('pes:select-sidecar-dir', async () => {
+    const win = global.mainWindowInstance || mainWindow;
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Pilih Folder Sidecar SA CHAOS PES',
+      properties: ['openDirectory'],
+    });
+    if (!result.canceled && result.filePaths.length > 0) {
+      const dir = result.filePaths[0];
+      return { ok: true, path: dir, engine: pesEngineService.setSidecarDir(dir) };
+    }
+    return { ok: false, canceled: true };
+  });
+
+  ipcMain.handle('pes:select-game-exe', async (_event, productId) => {
+    const win = global.mainWindowInstance || mainWindow;
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Pilih Executable Game PES',
+      properties: ['openFile'],
+      filters: [{ name: 'PES Executable', extensions: ['exe'] }],
+    });
+    if (!result.canceled && result.filePaths.length > 0) {
+      const exePath = result.filePaths[0];
+      return pesEngineService.setGamePath(productId, exePath);
+    }
+    return { ok: false, canceled: true };
   });
 }
 

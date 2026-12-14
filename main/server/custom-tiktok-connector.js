@@ -15,7 +15,165 @@ import {
 
 export { SIGNING_SERVERS, DEFAULT_SIGNING_SERVER };
 
-const SIGNER_BASE_URL = SIGNING_SERVERS.los_santos.url;
+export const SIGNER_BASE_URL = SIGNING_SERVERS.los_santos.url;
+
+/**
+ * Normalizes raw TikTok LIVE events from tiktok-live-connector v2.5+ (protobuf v3)
+ * into a unified shape compatible with SA-CHAOS's downstream handlers (tiktok.js),
+ * while preserving all original properties.
+ */
+export function normalizeTikTokEvent(type, rawData) {
+  if (!rawData || typeof rawData !== "object") {
+    return rawData;
+  }
+
+  const rawUser = rawData.user && typeof rawData.user === "object" ? rawData.user : {};
+  const uniqueId = String(
+    rawUser.uniqueId ||
+      rawUser.displayId ||
+      rawData.uniqueId ||
+      rawData.displayId ||
+      ""
+  ).trim();
+  const nickname = String(
+    rawUser.nickname ||
+      rawData.nickname ||
+      rawUser.name ||
+      ""
+  ).trim();
+  const rawUserId =
+    rawUser.userId ??
+    rawUser.idStr ??
+    rawUser.id ??
+    rawData.userId ??
+    "";
+  const userId = rawUserId !== "" && rawUserId !== null && rawUserId !== undefined
+    ? String(rawUserId).trim()
+    : "";
+  const profilePictureUrl =
+    rawData.profilePictureUrl ||
+    rawUser.profilePictureUrl ||
+    rawUser.avatarThumb?.urlList?.[0] ||
+    rawUser.avatarMedium?.urlList?.[0] ||
+    rawUser.avatarLarge?.urlList?.[0] ||
+    "";
+
+  const rawMsgId = String(
+    rawData.msgId ??
+      rawData.common?.msgId ??
+      rawData.messageId ??
+      ""
+  ).trim();
+  const msgId = rawMsgId && rawMsgId !== "0" ? rawMsgId : undefined;
+
+  const normalized = {
+    ...rawData,
+    uniqueId,
+    nickname,
+    userId,
+    profilePictureUrl,
+    user: {
+      ...rawUser,
+      uniqueId,
+      nickname,
+      userId,
+      profilePictureUrl,
+    },
+  };
+
+  if (msgId) {
+    normalized.msgId = msgId;
+  }
+
+  if (type === "chat") {
+    const text = String(
+      rawData.comment ??
+        rawData.content ??
+        rawData.message ??
+        ""
+    );
+    normalized.comment = text;
+    normalized.content = text;
+    normalized.message = text;
+  } else if (type === "gift") {
+    const giftObj = rawData.gift && typeof rawData.gift === "object" ? rawData.gift : {};
+    const giftDetails = rawData.giftDetails && typeof rawData.giftDetails === "object" ? rawData.giftDetails : {};
+
+    const giftId = rawData.giftId ?? giftObj.id ?? giftDetails.giftId ?? "";
+    const giftName = String(
+      rawData.giftName ??
+        giftObj.name ??
+        giftDetails.giftName ??
+        ""
+    ).trim();
+    const describe = String(
+      rawData.describe ??
+        giftObj.describe ??
+        giftDetails.describe ??
+        ""
+    ).trim();
+
+    const rawDiamond =
+      rawData.diamondCount ??
+      rawData.diamond_count ??
+      rawData.diamonds ??
+      rawData.diamondCost ??
+      giftObj.diamondCount ??
+      giftDetails.diamondCount ??
+      rawData.extendedGiftInfo?.diamond_count ??
+      0;
+    const diamondCount = Number.isFinite(Number(rawDiamond)) ? Number(rawDiamond) : 0;
+
+    const rawGiftType =
+      rawData.giftType ??
+      giftObj.type ??
+      giftDetails.giftType ??
+      giftObj.gift_type ??
+      giftObj.giftType;
+
+    const rawRepeat =
+      rawData.repeatCount ??
+      rawData.repeat_count ??
+      rawData.comboCount ??
+      1;
+    const repeatCount = Number.isFinite(Number(rawRepeat)) && Number(rawRepeat) >= 1
+      ? Number(rawRepeat)
+      : 1;
+
+    const repeatEnd =
+      rawData.repeatEnd === true ||
+      rawData.repeatEnd === 1 ||
+      rawData.repeatEnd === "true";
+
+    const groupId =
+      rawData.groupId !== undefined && rawData.groupId !== null
+        ? String(rawData.groupId)
+        : "";
+
+    const giftPictureUrl =
+      rawData.giftPictureUrl ||
+      giftObj.icon?.urlList?.[0] ||
+      giftObj.image?.urlList?.[0] ||
+      giftDetails.giftImage?.url?.[0] ||
+      "";
+
+    normalized.giftId = giftId;
+    normalized.giftName = giftName;
+    normalized.describe = describe;
+    normalized.diamondCount = diamondCount;
+    if (rawGiftType !== undefined && rawGiftType !== null) {
+      normalized.giftType = rawGiftType;
+    }
+    normalized.repeatCount = repeatCount;
+    normalized.repeatEnd = repeatEnd;
+    normalized.groupId = groupId;
+    if (giftPictureUrl) {
+      normalized.giftPictureUrl = giftPictureUrl;
+    }
+  }
+
+  return normalized;
+}
 
 // Initialize WebSocket configuration parameters per SA-CHAOS Signer requirements
 if (WebSocketConfigDefaults) {
@@ -318,7 +476,8 @@ export class CustomTikTokConnector {
   _dispatch(type, data) {
     if (typeof this.onEvent === "function") {
       try {
-        this.onEvent({ type, data, timestamp: Date.now() });
+        const normalized = normalizeTikTokEvent(type, data);
+        this.onEvent({ type, data: normalized, timestamp: Date.now() });
       } catch (err) {
         console.error(`[CustomTikTokConnector] Event dispatch error for ${type}:`, err);
       }

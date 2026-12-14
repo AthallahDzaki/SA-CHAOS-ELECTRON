@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import path from "path";
+import crypto from "crypto";
 import axios from "axios";
 import fileUpload from "express-fileupload";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, unlinkSync, copyFileSync } from "fs";
@@ -13,32 +14,52 @@ import { globalTikTokProviderManager } from "./tiktok-provider-manager.js";
 import { TIKTOK_PROVIDERS } from "./tiktok-constants.js";
 import { getLatestHeartbeatData, runHeartbeatCheck } from "./heartbeat.js";
 import { exclusiveManager } from "./exclusive.js";
+import { extractSaweriaStreamKey } from "./saweria-mediashare-client.js";
+import { extractSociaBuzzChannelId } from "./sociabuzz-mediashare-client.js";
+import { extractTrakteerOverlayToken } from "./trakteer-mediashare-client.js";
+import { extractTakoOverlayKey } from "./tako-overlay-client.js";
+import { sendSigned } from "./security.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 // __dirname is main/server, so __dirname/../../renderer points to the renderer folder in app.asar
 const RENDERER_PATH = path.join(__dirname, "..", "..", "renderer");
 import { SelectGTASA } from "./utils.js";
-import { checkAndSyncAutoUpdaterExe, checkAndSyncModFiles, checkAndSyncDesktopApp, runFallbackUpdater } from "./updater.js";
+import { checkAndSyncAutoUpdaterExe, syncModViaAutoUpdaterOrFallback, checkAndSyncDesktopApp, runFallbackUpdater } from "./updater.js";
 import {
   getGlobalP2PStatus,
   updateGlobalP2PConfig,
   getGlobalP2POrchestrator,
   DEFAULT_P2P_GENERAL_SETTINGS
 } from "./p2p/index.js";
-import { spawn } from "child_process";
-import { dialog } from "electron";
+let dialog = null;
+try {
+  const electron = await import("electron");
+  dialog = electron.dialog || electron.default?.dialog;
+} catch {}
 import { exec } from "child_process";
 import { logHistory } from "./logger.js";
 import { TikTokGatewayStatus } from "./tiktok.js";
 import { randomNess } from "./random.js";
+import {
+  PES_PRODUCTS,
+  normalizePesProductId,
+  isPesProduct,
+  buildSaChaosEffectListForPes,
+  getRegistrySnapshot,
+} from "../pes/pesRegistry.js";
+import { pesLicenseService } from "../pes/pesLicenseService.js";
+import { pesEngineService } from "../pes/pesEngineService.js";
 
-const PRODUCT_KEYS = Object.freeze({
+export const PRODUCT_KEYS = Object.freeze({
   DE: "SA-CHAOS-DE",
   CLASSIC: "SA-CHAOS-CLASSIC",
   SONIC: "SA-CHAOS-SONIC",
   MOUNTAIN: "SA-CHAOS-MOUNTAIN",
   VICECITY: "SA-CHAOS-VICECITY",
+  PES6: "SA-CHAOS-PES6",
+  PES13: "SA-CHAOS-PES13",
+  PES21: "SA-CHAOS-PES21",
   UNKNOWN: "UNKNOWN",
 });
 
@@ -53,6 +74,12 @@ const PRODUCT_EFFECT_JSON_URL = Object.freeze({
     "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/mountain/effects.json",
   [PRODUCT_KEYS.VICECITY]:
     "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/vicecity/effects.json",
+  [PRODUCT_KEYS.PES6]:
+    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes6/effects.json",
+  [PRODUCT_KEYS.PES13]:
+    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes13/effects.json",
+  [PRODUCT_KEYS.PES21]:
+    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes21/effects.json",
 });
 
 function resolveProductEffectUrl(productKey) {
@@ -89,7 +116,45 @@ const DEFAULT_SPINWHEEL_SETTINGS = Object.freeze({
   minDiamonds: 1,
 });
 
-function normalizeProductKey(rawValue) {
+export function detectProductFromGamePath(rawPath) {
+  const trimmed = String(rawPath || "").trim();
+  const lower = trimmed.toLowerCase();
+  const cleanPath = trimmed.replace(/\\[^\\]+\.exe$/i, "");
+
+  let product = PRODUCT_KEYS.UNKNOWN;
+  if (lower.endsWith("pes2021.exe") || (cleanPath && existsSync(path.join(cleanPath, "PES2021.exe")))) {
+    product = PRODUCT_KEYS.PES21;
+  } else if (lower.endsWith("pes2013.exe") || (cleanPath && existsSync(path.join(cleanPath, "pes2013.exe")))) {
+    product = PRODUCT_KEYS.PES13;
+  } else if (lower.endsWith("pes6.exe") || (cleanPath && existsSync(path.join(cleanPath, "pes6.exe")))) {
+    product = PRODUCT_KEYS.PES6;
+  } else if (
+    lower.endsWith("vicecity.exe") ||
+    lower.endsWith("gta-vc.exe") ||
+    lower.endsWith("gta_vc.exe") ||
+    (cleanPath && existsSync(path.join(cleanPath, "ViceCity.exe")))
+  ) {
+    product = PRODUCT_KEYS.VICECITY;
+  } else if (
+    lower.endsWith("sanandreas.exe") ||
+    (cleanPath && existsSync(path.join(cleanPath, "SanAndreas.exe")))
+  ) {
+    product = PRODUCT_KEYS.DE;
+  } else if (
+    lower.endsWith("gta_sa.exe") ||
+    (cleanPath && existsSync(path.join(cleanPath, "gta_sa.exe")))
+  ) {
+    product = PRODUCT_KEYS.CLASSIC;
+  }
+
+  return {
+    product,
+    cleanPath,
+    exePath: lower.endsWith(".exe") ? trimmed : "",
+  };
+}
+
+export function normalizeProductKey(rawValue) {
   let value = String(rawValue || "")
     .trim()
     .toUpperCase()
@@ -97,6 +162,22 @@ function normalizeProductKey(rawValue) {
 
   if (!value) {
     return PRODUCT_KEYS.UNKNOWN;
+  }
+
+  if (value.includes("MULTI") || value.includes("ALL")) {
+    return "ALL";
+  }
+
+  if (value.includes("PES21") || value.includes("PES2021") || value.includes("PES-21")) {
+    return PRODUCT_KEYS.PES21;
+  }
+
+  if (value.includes("PES13") || value.includes("PES2013") || value.includes("PES-13")) {
+    return PRODUCT_KEYS.PES13;
+  }
+
+  if (value.includes("PES6") || value.includes("PES06") || value.includes("PES-6")) {
+    return PRODUCT_KEYS.PES6;
   }
 
   if (value.includes("VICE") || value.includes("VC")) {
@@ -111,7 +192,7 @@ function normalizeProductKey(rawValue) {
     return PRODUCT_KEYS.CLASSIC;
   }
 
-  if (value.includes("DE")) {
+  if (value.includes("DE") || value.includes("SAN ANDREAS") || value.includes("SA")) {
     return PRODUCT_KEYS.DE;
   }
 
@@ -133,6 +214,436 @@ function ensureNumber(value, fallbackValue) {
     return fallbackValue;
   }
   return parsed;
+}
+
+export const ENTRY_INFO_POOL_MIN = 600;
+export const ENTRY_INFO_POOL_MAX = 16384;
+export const ENTRY_INFO_POOL_DEFAULT = 2400;
+
+export function normalizeTrafficDensityValue(raw) {
+  let value = String(raw ?? "").trim().toLowerCase();
+  if (!value || value === "vanilla" || value === "default" || value === "normal" || value === "off") {
+    return "vanilla";
+  }
+  if (value === "lively" || value === "ramai") {
+    return "lively";
+  }
+  if (value === "max" || value === "high" || value === "padat") {
+    return "max";
+  }
+  if (value === "extreme" || value === "jam" || value === "macet") {
+    return "extreme";
+  }
+
+  const num = Number(value);
+  if (Number.isFinite(num)) {
+    if (num <= 0.5) return "vanilla";
+    if (num < 1.5) return "lively";
+    if (num < 2.5) return "max";
+    if (num < 3.5) return "extreme";
+    if (num >= 5) {
+      const clamped = Math.round(Math.min(150, Math.max(5, num)));
+      return String(clamped);
+    }
+  }
+
+  return "vanilla";
+}
+
+export function normalizeEntryInfoPoolPatch(raw, fallback = true) {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "number") return raw !== 0;
+  const val = String(raw ?? "").trim().toLowerCase();
+  if (val === "1" || val === "true" || val === "yes" || val === "on") return true;
+  if (val === "0" || val === "false" || val === "no" || val === "off") return false;
+  return Boolean(fallback);
+}
+
+export function normalizeEntryInfoPoolSize(raw, fallback = ENTRY_INFO_POOL_DEFAULT) {
+  const num = parseInt(raw, 10);
+  if (!Number.isFinite(num)) {
+    return Math.min(ENTRY_INFO_POOL_MAX, Math.max(ENTRY_INFO_POOL_MIN, fallback));
+  }
+  return Math.min(ENTRY_INFO_POOL_MAX, Math.max(ENTRY_INFO_POOL_MIN, num));
+}
+
+export function syncChaosModIni(gtaPath, settings = {}) {
+  const cleanGtaPath = String(gtaPath || "").trim();
+  if (!cleanGtaPath || cleanGtaPath === "empty" || !existsSync(cleanGtaPath)) {
+    return { ok: false, reason: "missing_gta_path" };
+  }
+
+  const updates = {};
+  if (settings.trafficDensity !== undefined) {
+    updates.TrafficDensity = normalizeTrafficDensityValue(settings.trafficDensity);
+  }
+  if (settings.enableEntryInfoPoolPatch !== undefined) {
+    updates.EnableEntryInfoPoolPatch = normalizeEntryInfoPoolPatch(settings.enableEntryInfoPoolPatch) ? "1" : "0";
+  }
+  if (settings.entryInfoPoolSize !== undefined) {
+    updates.EntryInfoPoolSize = String(normalizeEntryInfoPoolSize(settings.entryInfoPoolSize));
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return { ok: true, skipped: true };
+  }
+
+  try {
+    const chaosModDir = path.join(cleanGtaPath, "ChaosMod");
+    if (!existsSync(chaosModDir)) {
+      mkdirSync(chaosModDir, { recursive: true });
+    }
+    const iniPath = path.join(chaosModDir, "config.ini");
+
+    if (!existsSync(iniPath)) {
+      const initialLines = [
+        "[Settings]",
+        "ShowHUD=1",
+        `EnableEntryInfoPoolPatch=${updates.EnableEntryInfoPoolPatch ?? "1"}`,
+        `EntryInfoPoolSize=${updates.EntryInfoPoolSize ?? String(ENTRY_INFO_POOL_DEFAULT)}`,
+        `TrafficDensity=${updates.TrafficDensity ?? "vanilla"}`,
+        "",
+      ];
+      writeFileSync(iniPath, initialLines.join("\r\n"), "utf8");
+      return { ok: true, path: iniPath, updates };
+    }
+
+    const rawContent = readFileSync(iniPath, "utf8");
+    const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
+    const lines = rawContent.split(/\r?\n/);
+
+    let settingsStart = -1;
+    let settingsEnd = lines.length;
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (/^\[.+\]$/.test(trimmed)) {
+        if (trimmed.toLowerCase() === "[settings]") {
+          settingsStart = i;
+        } else if (settingsStart !== -1) {
+          settingsEnd = i;
+          break;
+        }
+      }
+    }
+
+    const pendingKeys = new Map(
+      Object.entries(updates).map(([k, v]) => [k.toLowerCase(), { key: k, value: v }])
+    );
+
+    if (settingsStart === -1) {
+      if (lines.length > 0 && lines[lines.length - 1].trim() !== "") {
+        lines.push("");
+      }
+      lines.push("[Settings]");
+      for (const { key, value } of pendingKeys.values()) {
+        lines.push(`${key}=${value}`);
+      }
+    } else {
+      for (let i = settingsStart + 1; i < settingsEnd; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(";") || trimmed.startsWith("#")) {
+          continue;
+        }
+        const eqIdx = line.indexOf("=");
+        if (eqIdx === -1) continue;
+        const existingKey = line.slice(0, eqIdx).trim();
+        const lowerKey = existingKey.toLowerCase();
+        if (pendingKeys.has(lowerKey)) {
+          const entry = pendingKeys.get(lowerKey);
+          lines[i] = `${existingKey}=${entry.value}`;
+          pendingKeys.delete(lowerKey);
+        }
+      }
+
+      if (pendingKeys.size > 0) {
+        let insertAt = settingsEnd;
+        while (insertAt > settingsStart + 1 && lines[insertAt - 1].trim() === "") {
+          insertAt--;
+        }
+        const toInsert = Array.from(pendingKeys.values()).map(({ key, value }) => `${key}=${value}`);
+        lines.splice(insertAt, 0, ...toInsert);
+      }
+    }
+
+    let finalText = lines.join(eol);
+    if (!finalText.endsWith(eol)) {
+      finalText += eol;
+    }
+    writeFileSync(iniPath, finalText, "utf8");
+    return { ok: true, path: iniPath, updates };
+  } catch (err) {
+    console.warn("[LocalConfig] Failed to sync ChaosMod/config.ini:", err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+export const DEFAULT_MEDIASHARE_CONFIG = Object.freeze({
+  enabled: true,
+  volume: 85,
+  muted: false,
+  position: "top-right",
+  scale: 1.0,
+  width: 0,
+  height: 0,
+  marginX: 22,
+  marginY: 22,
+  opacity: 1.0,
+  maxDurationSec: 0,
+  maxQueueSize: 32,
+  showHeader: true,
+  showMessage: true,
+  showProgress: true,
+  groovyEnabled: true,
+  groovySpinMode: 1,
+  groovyIntensity: 1.0,
+  antiNsfwEnabled: true,
+  youtubeOnly: false,
+  blockedKeywords: "",
+  blockedUrls: "",
+});
+
+const VALID_MEDIASHARE_POSITIONS = new Set([
+  "top-right",
+  "top-left",
+  "bottom-right",
+  "bottom-left",
+  "top-center",
+  "center",
+]);
+
+function clampNumber(raw, min, max, fallback, decimals = null) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  const clamped = Math.max(min, Math.min(max, num));
+  if (decimals === 0) return Math.round(clamped);
+  if (typeof decimals === "number" && decimals > 0) {
+    const factor = Math.pow(10, decimals);
+    return Math.round(clamped * factor) / factor;
+  }
+  return clamped;
+}
+
+function toBool(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "boolean") return raw;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "true" || s === "1" || s === "yes" || s === "on") return true;
+  if (s === "false" || s === "0" || s === "no" || s === "off") return false;
+  return fallback;
+}
+
+export function normalizeMediaShareConfig(raw = {}, base = DEFAULT_MEDIASHARE_CONFIG) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const fallback = base && typeof base === "object" ? { ...DEFAULT_MEDIASHARE_CONFIG, ...base } : { ...DEFAULT_MEDIASHARE_CONFIG };
+  const rawPos = String(src.position ?? fallback.position ?? "top-right").trim().toLowerCase();
+  const position = VALID_MEDIASHARE_POSITIONS.has(rawPos) ? rawPos : "top-right";
+
+  return {
+    enabled: toBool(src.enabled, fallback.enabled),
+    volume: clampNumber(src.volume, 0, 100, fallback.volume, 0),
+    muted: toBool(src.muted, fallback.muted),
+    position,
+    scale: clampNumber(src.scale, 0.5, 2.0, fallback.scale, 2),
+    width: clampNumber(src.width, 0, 1920, fallback.width, 0),
+    height: clampNumber(src.height, 0, 1080, fallback.height, 0),
+    marginX: clampNumber(src.marginX, 0, 400, fallback.marginX, 0),
+    marginY: clampNumber(src.marginY, 0, 400, fallback.marginY, 0),
+    opacity: clampNumber(src.opacity, 0.2, 1.0, fallback.opacity, 2),
+    maxDurationSec: clampNumber(src.maxDurationSec, 0, 86400, fallback.maxDurationSec, 0),
+    maxQueueSize: clampNumber(src.maxQueueSize, 1, 50, fallback.maxQueueSize, 0),
+    showHeader: toBool(src.showHeader, fallback.showHeader),
+    showMessage: toBool(src.showMessage, fallback.showMessage),
+    showProgress: toBool(src.showProgress, fallback.showProgress),
+    groovyEnabled: toBool(src.groovyEnabled, fallback.groovyEnabled),
+    groovySpinMode: clampNumber(src.groovySpinMode, 0, 2, fallback.groovySpinMode, 0),
+    groovyIntensity: clampNumber(src.groovyIntensity, 0.4, 2.2, fallback.groovyIntensity, 2),
+    antiNsfwEnabled: toBool(src.antiNsfwEnabled, fallback.antiNsfwEnabled),
+    youtubeOnly: toBool(src.youtubeOnly, fallback.youtubeOnly),
+    blockedKeywords: String(src.blockedKeywords ?? fallback.blockedKeywords ?? "").trim(),
+    blockedUrls: String(src.blockedUrls ?? fallback.blockedUrls ?? "").trim(),
+  };
+}
+
+export function broadcastMediaShareConfig(rawConfig) {
+  const normalized = normalizeMediaShareConfig(rawConfig);
+  const bagibagiUrl = String(
+    rawConfig?.bagibagiAlertboxUrl ??
+      GeneralConfig?.DonationRelay?.BagiBagiAlertboxUrl ??
+      ""
+  ).trim();
+  const wsServer = global.wsServerInstance;
+  if (!wsServer || !wsServer.clients) {
+    return 0;
+  }
+
+  const payload = {
+    type: "mediashare_config",
+    data: {
+      ...normalized,
+      bagibagiAlertboxUrl: bagibagiUrl,
+    },
+  };
+
+  let sentCount = 0;
+  wsServer.clients.forEach((client) => {
+    try {
+      if (client && client.readyState === 1) {
+        sendSigned(client, payload);
+        sentCount++;
+      }
+    } catch (err) {
+      console.warn("[LocalConfig] Failed to broadcast mediashare_config:", err.message);
+    }
+  });
+  return sentCount;
+}
+
+export function broadcastMediaShareControl(options = {}) {
+  const wsServer = global.wsServerInstance;
+  if (!wsServer || !wsServer.clients) {
+    return 0;
+  }
+
+  const action = String(options.action || "").trim().toLowerCase();
+  let data;
+  if (action === "skip" || action === "stop") {
+    data = { action };
+  } else if (action === "test") {
+    const rawUrl = String(options.url || "").trim();
+    data = {
+      action: "test",
+      url: rawUrl || "https://www.youtube.com/watch?v=2z6CdT6kzQY",
+      sender: String(options.sender || "Test Preview").trim() || "Test Preview",
+      title: String(options.title || "Rp 10.000").trim() || "Rp 10.000",
+      message: String(options.message || "Preview posisi & volume MediaShare").trim(),
+      durationMs: clampNumber(options.durationMs, 3000, 120000, 15000, 0),
+    };
+  } else {
+    return 0;
+  }
+
+  const payload = {
+    type: "mediashare_control",
+    data,
+  };
+
+  let sentCount = 0;
+  wsServer.clients.forEach((client) => {
+    try {
+      if (client && client.readyState === 1) {
+        sendSigned(client, payload);
+        sentCount++;
+      }
+    } catch (err) {
+      console.warn("[LocalConfig] Failed to broadcast mediashare_control:", err.message);
+    }
+  });
+  return sentCount;
+}
+
+export function normalizeAudioVolume(raw, fallback = 100) {
+  if (raw === undefined || raw === null || raw === "") {
+    return fallback;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return fallback;
+  }
+  // Support 0.0-1.0 float (e.g. 0.8 -> 80) when strictly between 0 and 1
+  if (num > 0 && num <= 1 && String(raw).includes(".")) {
+    return Math.round(num * 100);
+  }
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+export function broadcastAudioVolume(volume) {
+  const normalized = normalizeAudioVolume(volume, 100);
+  const wsServer = global.wsServerInstance;
+  if (!wsServer || !wsServer.clients) {
+    return 0;
+  }
+
+  const payload = {
+    type: "set_volume",
+    data: {
+      audioVolume: normalized,
+    },
+  };
+
+  let sentCount = 0;
+  wsServer.clients.forEach((client) => {
+    try {
+      if (client && client.readyState === 1) {
+        sendSigned(client, payload);
+        sentCount++;
+      }
+    } catch (err) {
+      console.warn("[LocalConfig] Failed to broadcast set_volume:", err.message);
+    }
+  });
+  return sentCount;
+}
+
+export function broadcastMusicControl(action = "stop") {
+  const wsServer = global.wsServerInstance;
+  if (!wsServer || !wsServer.clients) {
+    return 0;
+  }
+
+  const isStopAll =
+    action === "stop_all" ||
+    action === "clear_queue" ||
+    action === "effect_stop_all_music";
+  const effectID = isStopAll ? "effect_stop_all_music" : "effect_stop_music";
+
+  const payload = {
+    type: "effect",
+    data: {
+      effectID,
+    },
+  };
+
+  let sentCount = 0;
+  wsServer.clients.forEach((client) => {
+    try {
+      if (client && client.readyState === 1) {
+        sendSigned(client, payload);
+        sentCount++;
+      }
+    } catch (err) {
+      console.warn(`[LocalConfig] Failed to broadcast ${effectID}:`, err.message);
+    }
+  });
+  return sentCount;
+}
+
+export function broadcastTrafficDensity(trafficDensity) {
+  const normalized = normalizeTrafficDensityValue(trafficDensity);
+  const wsServer = global.wsServerInstance;
+  if (!wsServer || !wsServer.clients) {
+    return 0;
+  }
+
+  const payload = {
+    type: "traffic_density",
+    data: {
+      trafficDensity: normalized,
+    },
+  };
+
+  let sentCount = 0;
+  wsServer.clients.forEach((client) => {
+    try {
+      if (client && client.readyState === 1) {
+        sendSigned(client, payload);
+        sentCount++;
+      }
+    } catch (err) {
+      console.warn("[LocalConfig] Failed to broadcast traffic_density:", err.message);
+    }
+  });
+  return sentCount;
 }
 
 export class LocalConfigHandler {
@@ -158,9 +669,13 @@ export class LocalConfigHandler {
     this.spinwheelPath = path.resolve(this.rootPath, "spinwheel-effects.json");
     this.saweriaPath = path.resolve(this.rootPath, "saweria.json");
     this.voteConfigPath = path.resolve(this.rootPath, "vote-config.json");
+    this.excludedEffectsPath = path.resolve(this.rootPath, "excluded-effects.json");
 
     this.syncTimer = null;
     this.eventClients = new Set();
+    this.licensedProduct = null;
+    this.licensedEdition = null;
+    this.licensedVersion = null;
     this.lastSyncMeta = {
       status: "idle",
       source: "local",
@@ -287,6 +802,18 @@ export class LocalConfigHandler {
       this.writeJSON(this.giftsPath, []);
     }
 
+    // Multi-Product initialization:
+    // Seed the active product's per-product gift file from gifts.json if gifts.json already has content
+    let activeProduct = this.getProductCode();
+    let activeProductGiftsPath = this.getProductGiftsPath(activeProduct);
+    if (!existsSync(activeProductGiftsPath) && existsSync(this.giftsPath)) {
+      let existingGifts = this.readJSON(this.giftsPath, []);
+      if (Array.isArray(existingGifts) && existingGifts.length > 0) {
+        this.writeJSON(activeProductGiftsPath, existingGifts);
+        console.log(`[LocalConfig] Seeded per-product gift file for ${activeProduct} from existing gifts.json`);
+      }
+    }
+
     if (!existsSync(this.giftImgPath)) {
       this.writeJSON(this.giftImgPath, []);
     }
@@ -307,9 +834,23 @@ export class LocalConfigHandler {
       this.writeJSON(this.voteConfigPath, this.getDefaultVoteConfig());
     }
 
+    if (!existsSync(this.excludedEffectsPath)) {
+      this.writeJSON(this.excludedEffectsPath, []);
+    }
+
     let config = this.readJSON(this.configPath, this.readJSON(this.configExamplePath, {}));
     if (this.ensureConfigShape(config)) {
       this.writeJSON(this.configPath, config);
+    }
+
+    if (
+      normalizeProductKey(config?.General?.Product || this.productCode) === PRODUCT_KEYS.DE &&
+      config?.General?.GTA_PATH &&
+      config.General.GTA_PATH !== "empty"
+    ) {
+      syncChaosModIni(config.General.GTA_PATH, {
+        trafficDensity: config.General.TrafficDensity,
+      });
     }
   }
 
@@ -343,23 +884,55 @@ export class LocalConfigHandler {
       try {
         let gtaPath = await SelectGTASA();
         if (gtaPath && gtaPath !== "empty") {
-          let cleanPath = gtaPath.replace(/\\(gta_sa\.exe|SanAndreas\.exe)$/i, "");
+          const { product: detectedRaw, cleanPath, exePath } = detectProductFromGamePath(gtaPath);
           let config = this.getConfig();
+          config.General = config.General || {};
           config.General.GTA_PATH = cleanPath;
-          if (existsSync(path.join(cleanPath, "SanAndreas.exe"))) {
-            config.General.Product = "SA-CHAOS-DE";
-            this.productCode = "SA-CHAOS-DE";
-          } else {
-            config.General.Product = "SA-CHAOS-CLASSIC";
-            this.productCode = "SA-CHAOS-CLASSIC";
-          }
+          const detectedProduct =
+            detectedRaw !== PRODUCT_KEYS.UNKNOWN ? detectedRaw : this.getProductCode() || PRODUCT_KEYS.CLASSIC;
+
+          config.General.ProductPaths = config.General.ProductPaths || {};
+          config.General.ProductPaths[detectedProduct] = cleanPath;
           this.writeJSON(this.configPath, config);
-          this.emitUpdate("config", { source: "change-gta-path", config });
-          checkAndSyncAutoUpdaterExe(cleanPath).catch(console.error);
-          await this.syncEffectsFromGithub("product-switch").catch((err) =>
-            console.warn("[LocalConfig] Product switch sync error:", err.message)
+
+          const detectedPesId = normalizePesProductId(detectedProduct);
+          if (detectedPesId && exePath) {
+            pesEngineService.setGamePath(detectedPesId, exePath);
+          } else {
+            if (detectedProduct === PRODUCT_KEYS.DE) {
+              syncChaosModIni(cleanPath, { trafficDensity: config.General.TrafficDensity });
+            }
+            checkAndSyncAutoUpdaterExe(cleanPath).catch(console.error);
+          }
+
+          // Auto-verify token.txt from this game folder if it exists (non-PES games)
+          let tokenValidated = false;
+          let tokenFilePath = path.join(cleanPath, "ChaosMod", "token.txt");
+          if (!detectedPesId && existsSync(tokenFilePath)) {
+            try {
+              let tokenVal = readFileSync(tokenFilePath, "utf8").trim();
+              if (tokenVal) {
+                const response = await axios.get(
+                  `https://updater.sa-chaos.my.id/check.php?token=${encodeURIComponent(tokenVal)}`,
+                  { headers: { "User-Agent": OFFICIAL_USER_AGENT } }
+                );
+                if (response.data && response.data.status !== "error") {
+                  this.applyApiLicense(response.data);
+                  tokenValidated = true;
+                  if (response.data.owner) {
+                    global.tokenOwner = response.data.owner;
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn("[LocalConfig] Auto token verification from GTA path warning:", err.message);
+            }
+          }
+
+          await this.switchProduct(detectedProduct, { force: true }).catch((err) =>
+            console.warn("[LocalConfig] Product switch error on change-gta-path:", err.message)
           );
-          return res.json({ status: "success", path: cleanPath, product: config.General.Product });
+          return res.json({ status: "success", path: cleanPath, product: detectedProduct, tokenValidated });
         }
         return res.json({ status: "cancelled" });
       } catch (e) {
@@ -426,10 +999,8 @@ export class LocalConfigHandler {
     });
 
     router.post("/auto-update", async (req, res) => {
-      const logs = [];
       const logFn = (msg) => {
         console.log("[AutoUpdater]", msg);
-        logs.push(msg + "\n");
       };
 
       try {
@@ -442,79 +1013,11 @@ export class LocalConfigHandler {
           });
         }
 
-        let autoUpdaterPath = path.join(gtaPath, "AutoUpdater.exe");
-
-        // 1. Pastikan binary AutoUpdater.exe di folder GTA selalu tersinkronisasi
-        try {
-          await checkAndSyncAutoUpdaterExe(gtaPath, false);
-        } catch (exeErr) {
-          logFn(`[System Warning] AutoUpdater.exe sync: ${exeErr.message}`);
-        }
-
-        // 2. Jalankan AutoUpdater.exe dengan argumen --electron (memory check, un-inject, update, re-inject)
-        if (existsSync(autoUpdaterPath)) {
-          logFn(`[System] Menjalankan AutoUpdater.exe (--electron) di: ${gtaPath}`);
-          return new Promise((resolve) => {
-            const child = spawn(autoUpdaterPath, ["--electron"], { cwd: gtaPath });
-
-            child.stdout.on("data", (data) => {
-              let str = data.toString();
-              console.log("[AutoUpdater]", str.trim());
-              logs.push(str);
-            });
-
-            child.stderr.on("data", (data) => {
-              let str = data.toString();
-              console.error("[AutoUpdater ERR]", str.trim());
-              logs.push(`[ERR] ${str}`);
-            });
-
-            child.on("error", (err) => {
-              logFn(`[System Error] Gagal menjalankan AutoUpdater.exe: ${err.message}`);
-              return resolve(res.json({
-                status: "error",
-                code: -1,
-                logs: logs.join(""),
-                message: err.message,
-              }));
-            });
-
-            child.on("close", (code) => {
-              logFn(`\n[System] AutoUpdater selesai (exit code: ${code}).`);
-              return resolve(res.json({
-                status: code === 0 ? "success" : "error",
-                code,
-                logs: logs.join(""),
-              }));
-            });
-          });
-        }
-
-        // 3. Fallback: jika AutoUpdater.exe tidak ditemukan, gunakan sinkronisasi internal Electron
-        logFn(`[System] AutoUpdater.exe tidak ditemukan, menggunakan sinkronisasi internal Electron...`);
-        let modSuccess = false;
-        try {
-          const modResult = await checkAndSyncModFiles(gtaPath, logFn);
-          if (modResult?.status === "up_to_date") {
-            modSuccess = true;
-            logFn(`[System] File mod sudah up to date (Hash: ${modResult.hash || "cocok"}).`);
-          } else if (modResult?.status === "success") {
-            modSuccess = true;
-            logFn(`[System] Pembaruan mod berhasil dipasang (${modResult.extractedCount || 0} file diperbarui).`);
-          } else if (modResult?.status === "error") {
-            logFn(`[System Error] ${modResult.message}`);
-          }
-        } catch (modErr) {
-          logFn(`[System Error] Mod sync error: ${modErr.message}`);
-        }
-
-        logFn(`\n[System] Proses pemeriksaan pembaruan selesai.`);
-
-        return res.json({
-          status: modSuccess ? "success" : "error",
-          code: modSuccess ? 0 : 1,
-          logs: logs.join(""),
+        const result = await syncModViaAutoUpdaterOrFallback(gtaPath, {
+          allowPromptOnInvalid: false,
+          logger: logFn
         });
+        return res.json(result);
       } catch (e) {
         return res.status(500).json({ status: "error", message: e.message });
       }
@@ -536,7 +1039,7 @@ export class LocalConfigHandler {
           }
         }
         
-        const filesToCopy = ["config.json", "effects.json", "gifts.json", "gift-img.json", "gce.json", "saweria.json", "spinwheel-effects.json", "vote-config.json"];
+        const filesToCopy = ["config.json", "effects.json", "gifts.json", "gift-img.json", "gce.json", "saweria.json", "spinwheel-effects.json", "vote-config.json", "excluded-effects.json"];
         let copiedCount = 0;
         
         for (const file of filesToCopy) {
@@ -597,14 +1100,227 @@ export class LocalConfigHandler {
     });
 
     router.get("/product", (req, res) => {
-      res.json({ product: this.getProductCode() });
+      res.json({
+        product: this.getProductCode(),
+        licensedProduct: this.licensedProduct || this.getProductCode(),
+        licensedEdition: this.licensedEdition || null,
+        licensedVersion: this.licensedVersion || null,
+        isLicenseLocked: this.isLicenseLocked(),
+      });
     });
 
     router.get("/get-product", (req, res) => {
       res.json({
         status: "success",
         product: this.getProductCode(),
+        licensedProduct: this.licensedProduct || this.getProductCode(),
+        licensedEdition: this.licensedEdition || null,
+        licensedVersion: this.licensedVersion || null,
+        isLicenseLocked: this.isLicenseLocked(),
       });
+    });
+
+    router.get("/products", (req, res) => {
+      res.json({
+        status: "success",
+        activeProduct: this.getProductCode(),
+        licensedProduct: this.licensedProduct || this.getProductCode(),
+        licensedEdition: this.licensedEdition || null,
+        licensedVersion: this.licensedVersion || null,
+        isLicenseLocked: this.isLicenseLocked(),
+        products: [
+          {
+            key: PRODUCT_KEYS.DE,
+            name: "GTA San Andreas: Definitive Edition",
+            shortName: "SA-DE",
+            exe: "SanAndreas.exe",
+            badgeColor: "#3b82f6",
+            icon: "fas fa-car",
+            description: "GTA Trilogy - The Definitive Edition (San Andreas)",
+          },
+          {
+            key: PRODUCT_KEYS.VICECITY,
+            name: "GTA Vice City: Definitive Edition",
+            shortName: "VC-DE",
+            exe: "ViceCity.exe",
+            badgeColor: "#ec4899",
+            icon: "fas fa-cocktail",
+            description: "GTA Trilogy - The Definitive Edition (Vice City)",
+          },
+          {
+            key: PRODUCT_KEYS.CLASSIC,
+            name: "GTA San Andreas (Classic)",
+            shortName: "SA Classic",
+            exe: "gta_sa.exe",
+            badgeColor: "#10b981",
+            icon: "fas fa-gamepad",
+            description: "Original GTA San Andreas v1.0 US",
+          },
+          {
+            key: PRODUCT_KEYS.PES6,
+            pesProductId: "pes6",
+            name: PES_PRODUCTS.pes6.name,
+            shortName: PES_PRODUCTS.pes6.shortName,
+            exe: PES_PRODUCTS.pes6.processName,
+            badgeColor: PES_PRODUCTS.pes6.badgeColor,
+            icon: PES_PRODUCTS.pes6.icon,
+            description: PES_PRODUCTS.pes6.description,
+            isPes: true,
+            licensed: pesLicenseService.isProductVerified("pes6"),
+          },
+          {
+            key: PRODUCT_KEYS.PES13,
+            pesProductId: "pes13",
+            name: PES_PRODUCTS.pes13.name,
+            shortName: PES_PRODUCTS.pes13.shortName,
+            exe: PES_PRODUCTS.pes13.processName,
+            badgeColor: PES_PRODUCTS.pes13.badgeColor,
+            icon: PES_PRODUCTS.pes13.icon,
+            description: PES_PRODUCTS.pes13.description,
+            isPes: true,
+            licensed: pesLicenseService.isProductVerified("pes13"),
+          },
+          {
+            key: PRODUCT_KEYS.PES21,
+            pesProductId: "pes21",
+            name: PES_PRODUCTS.pes21.name,
+            shortName: PES_PRODUCTS.pes21.shortName,
+            exe: PES_PRODUCTS.pes21.processName,
+            badgeColor: PES_PRODUCTS.pes21.badgeColor,
+            icon: PES_PRODUCTS.pes21.icon,
+            description: PES_PRODUCTS.pes21.description,
+            isPes: true,
+            licensed: pesLicenseService.isProductVerified("pes21"),
+          },
+        ],
+        pesLicense: pesLicenseService.getState(),
+      });
+    });
+
+    // ================= SA CHAOS PES SERIES REST ROUTES =================
+    router.get("/pes/registry", (_req, res) => {
+      res.json({ ok: true, registry: getRegistrySnapshot() });
+    });
+
+    router.get("/pes/state", (_req, res) => {
+      res.json({
+        ok: true,
+        license: pesLicenseService.getState(),
+        engine: pesEngineService.getState(),
+      });
+    });
+
+    router.post("/pes/verify-login", async (req, res) => {
+      const owner = req.body?.owner || "";
+      const result = await pesLicenseService.verifyLogin(owner);
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/verify-product", async (req, res) => {
+      const productId = req.body?.productId || req.body?.product || "";
+      const owner = req.body?.owner || "";
+      const result = await pesLicenseService.verifyProduct(productId, owner);
+      res.status(result.ok ? 200 : 403).json(result);
+    });
+
+    router.post("/pes/logout", async (_req, res) => {
+      await pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 250 });
+      res.json({ ok: true, license: pesLicenseService.logout() });
+    });
+
+    router.post("/pes/start", async (req, res) => {
+      const productId = req.body?.productId || req.body?.product || "";
+      const skipSpawnIfMissing = Boolean(req.body?.skipSpawnIfMissing);
+      const result = await pesEngineService.startProduct(productId, { skipSpawnIfMissing });
+      res.status(result.ok ? 200 : (result.code === "PRODUCT_NOT_ALLOWED" ? 403 : 400)).json(result);
+    });
+
+    router.post("/pes/stop", async (_req, res) => {
+      const result = await pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 500 });
+      res.json({ ...result, engine: pesEngineService.getState() });
+    });
+
+    router.post("/pes/download-sidecar", async (req, res) => {
+      const productId = req.body?.productId || req.body?.product || "";
+      const forceDownload = Boolean(req.body?.forceDownload);
+      const result = await pesEngineService.ensureSidecarBinary(productId, { forceDownload });
+      res.status(result.ok ? 200 : 400).json({ ...result, engine: pesEngineService.getState() });
+    });
+
+    router.post("/pes/send-effect", (req, res) => {
+      const result = pesEngineService.sendEffect(req.body || {});
+      res.status(result.ok ? 200 : (result.code === "PRODUCT_NOT_ALLOWED" ? 403 : 400)).json(result);
+    });
+
+    router.post("/pes/cancel-timer", (req, res) => {
+      const result = pesEngineService.cancelTimer(req.body?.group);
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/clear-timers", (_req, res) => {
+      const result = pesEngineService.clearTimers();
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/set-game-path", (req, res) => {
+      const result = pesEngineService.setGamePath(req.body?.productId, req.body?.path);
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/reload-game", (req, res) => {
+      const result = pesEngineService.reloadGame(req.body?.path || "");
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/launch-game", async (req, res) => {
+      const productId = req.body?.productId || req.body?.product || "";
+      const result = await pesEngineService.launchGame(productId);
+      res.status(result.ok ? 200 : 400).json(result);
+    });
+
+    router.post("/pes/set-sidecar-dir", (req, res) => {
+      const engine = pesEngineService.setSidecarDir(req.body?.dir || req.body?.path || "");
+      res.json({ ok: true, engine });
+    });
+
+    router.post("/switch-product", async (req, res) => {
+      try {
+        let target = req.body?.product || req.body?.productKey || req.body?.product_key;
+        if (!target) {
+          return res.status(400).json({ status: "error", message: "Parameter 'product' diperlukan" });
+        }
+        let force = Boolean(req.body?.force);
+        let result = await this.switchProduct(target, { force });
+        return res.json(result);
+      } catch (err) {
+        const isForbidden = this.isLicenseLocked() && !req.body?.force;
+        return res.status(isForbidden ? 403 : 500).json({
+          status: isForbidden ? "forbidden" : "error",
+          message: err.message,
+          licensedProduct: this.licensedProduct,
+          current: this.getProductCode(),
+        });
+      }
+    });
+
+    router.post("/set-product", async (req, res) => {
+      try {
+        let target = req.body?.product || req.body?.productKey || req.body?.product_key;
+        if (!target) {
+          return res.status(400).json({ status: "error", message: "Parameter 'product' diperlukan" });
+        }
+        let force = Boolean(req.body?.force);
+        let result = await this.switchProduct(target, { force });
+        return res.json(result);
+      } catch (err) {
+        const isForbidden = this.isLicenseLocked() && !req.body?.force;
+        return res.status(isForbidden ? 403 : 500).json({
+          status: isForbidden ? "forbidden" : "error",
+          message: err.message,
+          licensedProduct: this.licensedProduct,
+          current: this.getProductCode(),
+        });
+      }
     });
 
     router.get("/logs", (req, res) => {
@@ -742,6 +1458,8 @@ export class LocalConfigHandler {
         String(effectInput).trim().toLowerCase() === "wheel"
       ) {
         gift.run_effect = "spinwheel";
+      } else if (String(effectInput).trim().toLowerCase() === "immune") {
+        gift.run_effect = "immune";
       } else {
         let selectedEffect = this.resolveEffectByInput(effects, effectInput);
         if (!selectedEffect) {
@@ -801,7 +1519,7 @@ export class LocalConfigHandler {
         gift.run_count = gift.repeat_count;
       }
 
-      this.writeJSON(this.giftsPath, gifts);
+      this.saveGifts(gifts);
       this.emitUpdate("gifts", {
         source: "setgift",
         gifts,
@@ -1004,19 +1722,38 @@ export class LocalConfigHandler {
           }
 
           let selectedEffect = this.findEffectById(effectList, effectId);
-          if (!selectedEffect) {
-            return null;
-          }
-
           let customLabel = String(item?.custom_label || item?.customLabel || item?.custom_name || "").trim();
           let displayName = String(item?.name || "").trim();
-          let finalName = customLabel || displayName || selectedEffect.name;
 
-          return {
+          if (!selectedEffect) {
+            if (effectList.length > 0) {
+              return null;
+            }
+            let fallbackName = customLabel || displayName || effectId;
+            let fallbackEntry = {
+              id: effectId,
+              name: fallbackName,
+            };
+            if (customLabel) {
+              fallbackEntry.custom_label = customLabel;
+            }
+            return fallbackEntry;
+          }
+
+          let defaultName = String(selectedEffect.name || "").trim();
+          let finalCustomLabel =
+            (customLabel && customLabel !== defaultName ? customLabel : "") ||
+            (displayName && displayName !== defaultName ? displayName : "");
+          let finalName = finalCustomLabel || defaultName;
+
+          let entry = {
             id: selectedEffect.id,
             name: finalName,
-            custom_label: customLabel || (finalName !== selectedEffect.name ? finalName : undefined),
           };
+          if (finalCustomLabel) {
+            entry.custom_label = finalCustomLabel;
+          }
+          return entry;
         })
         .filter((item) => item != null);
 
@@ -1040,7 +1777,7 @@ export class LocalConfigHandler {
       }
 
       let spinwheel = { effects: sanitized, settings: nextSettings };
-      this.writeJSON(this.spinwheelPath, spinwheel);
+      this.saveSpinwheelConfig(spinwheel);
       this.emitUpdate("spinwheel", {
         source: "handle-spinwheel-config",
         spinwheel,
@@ -1179,6 +1916,60 @@ export class LocalConfigHandler {
       } else {
         return res.status(500).json({ status: "error", message: "Execution handler tidak terdaftar" });
       }
+    });
+
+    router.get(["/excluded-effects", "/get-excluded-effects"], (req, res) => {
+      let productKey = req.query.product || req.query.productKey;
+      let exclusions = this.getExcludedEffects(productKey);
+      return res.json({
+        status: "success",
+        product: productKey || this.getProductCode(),
+        excludedEffects: exclusions,
+        totalExcluded: exclusions.length,
+      });
+    });
+
+    router.post(["/handle-excluded-effects", "/set-excluded-effects", "/excluded-effects"], (req, res) => {
+      let raw = req.body?.excludedEffects ?? req.body?.effects ?? req.body?.excluded ?? req.body;
+      let list = [];
+      if (typeof raw === "string") {
+        try {
+          list = JSON.parse(raw);
+        } catch {
+          list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        }
+      } else if (Array.isArray(raw)) {
+        list = raw;
+      } else if (raw && Array.isArray(raw.excludedEffects)) {
+        list = raw.excludedEffects;
+      }
+
+      // Normalisasi ke array of string IDs
+      let normalized = list
+        .map((item) => (typeof item === "object" && item ? item.id || item.name : item))
+        .map((id) => String(id || "").trim())
+        .filter((id) => id !== "");
+
+      // Hilangkan duplikat
+      normalized = Array.from(new Set(normalized));
+
+      let productKey = req.body?.product || req.body?.productKey || this.getProductCode();
+      this.saveExcludedEffects(normalized, productKey);
+
+      this.emitUpdate("excluded-effects", {
+        source: "handle-excluded-effects",
+        product: productKey,
+        excludedEffects: normalized,
+      });
+
+      console.log(`[LocalConfig] Saved ${normalized.length} excluded effects for product ${productKey}`);
+      return res.json({
+        status: "success",
+        message: "Daftar pengecualian Random Effect berhasil disimpan!",
+        product: productKey,
+        excludedEffects: normalized,
+        totalExcluded: normalized.length,
+      });
     });
 
     router.get(["/vote-config", "/get-vote-config"], (req, res) => {
@@ -1341,26 +2132,57 @@ export class LocalConfigHandler {
     router.post("/select-gta-path", async (req, res) => {
       let gtaPath = await SelectGTASA();
       if (gtaPath && gtaPath !== "empty") {
-        let cleanPath = gtaPath.trim().replace(/\\(gta_sa\.exe|SanAndreas\.exe)$/i, "");
-        
+        const { product: detectedRaw, cleanPath, exePath } = detectProductFromGamePath(gtaPath);
         let config = this.getConfig();
+        config.General = config.General || {};
         config.General.GTA_PATH = cleanPath;
-        if (gtaPath.toLowerCase().endsWith("sanandreas.exe") || existsSync(path.join(cleanPath, "SanAndreas.exe"))) {
-          config.General.Product = "SA-CHAOS-DE";
-          this.productCode = "SA-CHAOS-DE";
-        } else {
-          config.General.Product = "SA-CHAOS-CLASSIC";
-          this.productCode = "SA-CHAOS-CLASSIC";
-        }
+        const detectedProduct =
+          detectedRaw !== PRODUCT_KEYS.UNKNOWN ? detectedRaw : this.getProductCode() || PRODUCT_KEYS.CLASSIC;
+
+        config.General.ProductPaths = config.General.ProductPaths || {};
+        config.General.ProductPaths[detectedProduct] = cleanPath;
         this.writeJSON(this.configPath, config);
-        this.emitUpdate("config", { source: "select-gta-path", config });
-        await this.syncEffectsFromGithub("product-switch").catch((err) =>
-          console.warn("[LocalConfig] Product switch sync error:", err.message)
+        if (detectedProduct === PRODUCT_KEYS.DE) {
+          syncChaosModIni(cleanPath, { trafficDensity: config.General.TrafficDensity });
+        }
+
+        // If a PES executable was chosen, also save its path in pesEngineService for Reload Game
+        const detectedPesId = normalizePesProductId(detectedProduct);
+        if (detectedPesId && exePath) {
+          pesEngineService.setGamePath(detectedPesId, exePath);
+        }
+
+        // Auto-verify token.txt from this game folder if it exists (non-PES games)
+        let tokenValidated = false;
+        let tokenFilePath = path.join(cleanPath, "ChaosMod", "token.txt");
+        if (!detectedPesId && existsSync(tokenFilePath)) {
+          try {
+            let tokenVal = readFileSync(tokenFilePath, "utf8").trim();
+            if (tokenVal) {
+              const response = await axios.get(
+                `https://updater.sa-chaos.my.id/check.php?token=${encodeURIComponent(tokenVal)}`,
+                { headers: { "User-Agent": OFFICIAL_USER_AGENT } }
+              );
+              if (response.data && response.data.status !== "error") {
+                this.applyApiLicense(response.data);
+                tokenValidated = true;
+                if (response.data.owner) {
+                  global.tokenOwner = response.data.owner;
+                }
+              }
+            }
+          } catch (err) {
+            console.warn("[LocalConfig] Auto token verification from game path warning:", err.message);
+          }
+        }
+
+        await this.switchProduct(detectedProduct, { force: true }).catch((err) =>
+          console.warn("[LocalConfig] Product switch error on select-gta-path:", err.message)
         );
-        return res.json({ status: "success", path: cleanPath, product: config.General.Product });
+        return res.json({ status: "success", path: cleanPath, product: detectedProduct, tokenValidated });
       }
 
-      return res.json({ status: "error", message: "GTA Path not found" });
+      return res.json({ status: "error", message: "Game Path not found" });
     });
 
 
@@ -1610,6 +2432,25 @@ export class LocalConfigHandler {
           }
         }
 
+        // Apply API License: extract edition / version and enforce multi-product switch
+        const licenseInfo = this.applyApiLicense(response.data);
+        if (
+          licenseInfo &&
+          licenseInfo.licensedProduct &&
+          licenseInfo.licensedProduct !== PRODUCT_KEYS.UNKNOWN &&
+          licenseInfo.licensedProduct !== "ALL"
+        ) {
+          const currentProd = this.getProductCode();
+          if (currentProd !== licenseInfo.licensedProduct) {
+            console.log(
+              `[LocalConfig] Token license authorizes product ${licenseInfo.licensedProduct} (edition: ${licenseInfo.edition}). Auto-switching from ${currentProd}...`
+            );
+            await this.switchProduct(licenseInfo.licensedProduct, { force: true }).catch((err) =>
+              console.warn("[LocalConfig] Auto-switch on token validation warning:", err.message)
+            );
+          }
+        }
+
         // Check if current live user is detected and matches owner
         const currentLiveUser = global.TiktokHandler?.indofinityStatus?.uniqueId || "";
         const verification = verifyTokenOwner(owner, currentLiveUser);
@@ -1622,22 +2463,53 @@ export class LocalConfigHandler {
             message: verification.message,
             owner: owner,
             currentLiveUser: currentLiveUser,
-            expired_at: expiredAt
+            expired_at: expiredAt,
+            product: this.getProductCode(),
+            licensedProduct: this.licensedProduct,
+            edition: this.licensedEdition,
+            version: this.licensedVersion,
           });
         }
         
-        return res.json({ status: "success", message: "Token is valid.", expired_at: expiredAt, owner: owner });
+        return res.json({
+          status: "success",
+          message: "Token is valid.",
+          expired_at: expiredAt,
+          owner: owner,
+          product: this.getProductCode(),
+          licensedProduct: this.licensedProduct,
+          edition: this.licensedEdition,
+          version: this.licensedVersion,
+        });
       } catch (err) {
         console.error("Token validation error:", err);
         return res.json({ status: "invalid", message: "Failed to connect to validation server." });
       }
     });
 
-    router.post("/handle-general-config", (req, res) => {
+    router.post("/handle-general-config", async (req, res) => {
       let config = this.getConfig();
       let general = config.General;
       let prevProduct = general?.Product;
       let productChanged = false;
+
+      if (req.body["product"] != undefined || req.body["product_key"] != undefined || req.body["Product"] != undefined) {
+        let requestedProduct = req.body["product"] || req.body["product_key"] || req.body["Product"];
+        let normalized = normalizeProductKey(requestedProduct);
+        if (normalized !== PRODUCT_KEYS.UNKNOWN && normalized !== prevProduct) {
+          if (this.isLicenseLocked() && normalized !== this.licensedProduct) {
+            console.warn(
+              `[LocalConfig] Manual product switch rejected: token license is locked to ${this.licensedProduct}`
+            );
+          } else {
+            await this.switchProduct(normalized).catch((err) =>
+              console.warn("[LocalConfig] Product switch warning in handle-general-config:", err.message)
+            );
+            productChanged = true;
+            prevProduct = normalized;
+          }
+        }
+      }
 
       if (req.body["port"] != undefined) {
         let value = parseInt(req.body["port"], 10);
@@ -1646,30 +2518,80 @@ export class LocalConfigHandler {
         }
       }
 
-      if (req.body["GTA_PATH"] != undefined) {
-        general.GTA_PATH = req.body["GTA_PATH"];
-        if (existsSync(path.join(general.GTA_PATH, "SanAndreas.exe"))) {
-          general.Product = "SA-CHAOS-DE";
-          this.productCode = "SA-CHAOS-DE";
-        } else if (existsSync(path.join(general.GTA_PATH, "gta_sa.exe"))) {
-          general.Product = "SA-CHAOS-CLASSIC";
-          this.productCode = "SA-CHAOS-CLASSIC";
-        }
-        if (general.Product !== prevProduct) {
+      const rawGtaPath = req.body["GTA_PATH"] ?? req.body["gta_path"];
+      if (rawGtaPath != undefined) {
+        general.GTA_PATH = rawGtaPath;
+        const { product: detected } = detectProductFromGamePath(general.GTA_PATH);
+        if (detected !== PRODUCT_KEYS.UNKNOWN && detected !== prevProduct) {
+          await this.switchProduct(detected).catch((err) =>
+            console.warn("[LocalConfig] Product switch warning on GTA_PATH:", err.message)
+          );
           productChanged = true;
         }
       }
 
-      if (req.body["minimize_to_tray"] != undefined) {
-        general.MinimizeToTray = String(req.body["minimize_to_tray"]).toLowerCase() === "true";
+      const rawMinimize = req.body["minimize_to_tray"] ?? req.body["minimize-to-tray"];
+      if (rawMinimize != undefined) {
+        general.MinimizeToTray = String(rawMinimize).toLowerCase() === "true";
       }
 
-      if (req.body["verbose_log"] != undefined) {
-        general.VerboseLog = String(req.body["verbose_log"]).toLowerCase() === "true";
+      const rawVerbose = req.body["verbose_log"] ?? req.body["verbose-log"];
+      if (rawVerbose != undefined) {
+        general.VerboseLog = String(rawVerbose).toLowerCase() === "true";
       }
 
-      if (req.body["log_to_file"] != undefined) {
-        general.LogToFile = String(req.body["log_to_file"]).toLowerCase() === "true";
+      const rawLogToFile = req.body["log_to_file"] ?? req.body["log-to-file"];
+      if (rawLogToFile != undefined) {
+        general.LogToFile = String(rawLogToFile).toLowerCase() === "true";
+      }
+
+      const activeProductAfterGta = normalizeProductKey(general?.Product || this.getProductCode());
+      const isDefinitiveEdition = activeProductAfterGta === PRODUCT_KEYS.DE;
+
+      const rawTrafficDensity =
+        req.body["traffic_density"] ??
+        req.body["trafficDensity"] ??
+        req.body["TrafficDensity"] ??
+        req.body["traffic-density"];
+      const hasTrafficDensityUpdate = isDefinitiveEdition && rawTrafficDensity != undefined;
+      if (hasTrafficDensityUpdate) {
+        general.TrafficDensity = normalizeTrafficDensityValue(rawTrafficDensity);
+      }
+
+      const rawAudioVolume =
+        req.body["audio_volume"] ??
+        req.body["audioVolume"] ??
+        req.body["AudioVolume"] ??
+        req.body["volume"];
+      const hasAudioVolumeUpdate = rawAudioVolume != undefined && rawAudioVolume !== "";
+      if (hasAudioVolumeUpdate) {
+        general.AudioVolume = normalizeAudioVolume(rawAudioVolume, general.AudioVolume ?? 100);
+      }
+
+      const rawEntryInfoPatch =
+        req.body["enable_entry_info_pool_patch"] ??
+        req.body["enableEntryInfoPoolPatch"] ??
+        req.body["EnableEntryInfoPoolPatch"] ??
+        req.body["enable-entry-info-pool-patch"];
+      const hasEntryInfoPatchUpdate = isDefinitiveEdition && rawEntryInfoPatch != undefined;
+      if (hasEntryInfoPatchUpdate) {
+        general.EnableEntryInfoPoolPatch = normalizeEntryInfoPoolPatch(
+          rawEntryInfoPatch,
+          general.EnableEntryInfoPoolPatch ?? true,
+        );
+      }
+
+      const rawEntryInfoPoolSize =
+        req.body["entry_info_pool_size"] ??
+        req.body["entryInfoPoolSize"] ??
+        req.body["EntryInfoPoolSize"] ??
+        req.body["entry-info-pool-size"];
+      const hasEntryInfoPoolSizeUpdate = isDefinitiveEdition && rawEntryInfoPoolSize != undefined;
+      if (hasEntryInfoPoolSizeUpdate) {
+        general.EntryInfoPoolSize = normalizeEntryInfoPoolSize(
+          rawEntryInfoPoolSize,
+          general.EntryInfoPoolSize ?? ENTRY_INFO_POOL_DEFAULT,
+        );
       }
 
       if (req.body["cooldown"] != undefined) {
@@ -1813,20 +2735,24 @@ export class LocalConfigHandler {
         );
       }
 
-      if (req.body["diamond_tracking_enabled"] != undefined) {
+      const rawDiamondEnabled =
+        req.body["diamond_tracking_enabled"] ?? req.body["diamond-tracking-enabled"];
+      if (rawDiamondEnabled != undefined) {
         if (!config.Tiktok) {
           config.Tiktok = {};
         }
         config.Tiktok.DiamondTrackingEnabled =
-          String(req.body["diamond_tracking_enabled"]).toLowerCase() === "true";
+          String(rawDiamondEnabled).toLowerCase() === "true";
       }
 
-      if (req.body["diamond_tracking_accepted"] != undefined) {
+      const rawDiamondAccepted =
+        req.body["diamond_tracking_accepted"] ?? req.body["diamond-tracking-accepted"];
+      if (rawDiamondAccepted != undefined) {
         if (!config.Tiktok) {
           config.Tiktok = {};
         }
         config.Tiktok.DiamondTrackingAccepted =
-          String(req.body["diamond_tracking_accepted"]).toLowerCase() === "true";
+          String(rawDiamondAccepted).toLowerCase() === "true";
       }
 
       const p2pUpdates = {};
@@ -1895,6 +2821,31 @@ export class LocalConfigHandler {
 
       this.ensureConfigShape(config);
       this.writeJSON(this.configPath, config);
+
+      if (isDefinitiveEdition && general.GTA_PATH && general.GTA_PATH !== "empty") {
+        const iniSyncSettings = {};
+        if (hasTrafficDensityUpdate || rawGtaPath != undefined) {
+          iniSyncSettings.trafficDensity = general.TrafficDensity;
+        }
+        if (hasEntryInfoPatchUpdate) {
+          iniSyncSettings.enableEntryInfoPoolPatch = general.EnableEntryInfoPoolPatch;
+        }
+        if (hasEntryInfoPoolSizeUpdate) {
+          iniSyncSettings.entryInfoPoolSize = general.EntryInfoPoolSize;
+        }
+        if (Object.keys(iniSyncSettings).length > 0) {
+          syncChaosModIni(general.GTA_PATH, iniSyncSettings);
+        }
+      }
+
+      if (hasTrafficDensityUpdate) {
+        broadcastTrafficDensity(general.TrafficDensity);
+      }
+
+      if (hasAudioVolumeUpdate) {
+        broadcastAudioVolume(general.AudioVolume);
+      }
+
       if (Object.keys(p2pUpdates).length > 0) {
         updateGlobalP2PConfig(p2pUpdates).catch((err) =>
           console.warn("[LocalConfig] P2P runtime sync warning:", err.message)
@@ -1911,7 +2862,77 @@ export class LocalConfigHandler {
         );
       }
 
-      return res.json({ status: "success" });
+      return res.json({
+        status: "success",
+        trafficDensity: general.TrafficDensity,
+        audioVolume: normalizeAudioVolume(general.AudioVolume, 100),
+      });
+    });
+
+    router.post("/audio-volume", (req, res) => {
+      const config = this.readJSON(this.configPath, {});
+      if (!config.General || typeof config.General !== "object") {
+        config.General = {};
+      }
+      const rawVol =
+        req.body?.audioVolume ??
+        req.body?.audio_volume ??
+        req.body?.volume ??
+        req.body?.musicVolume ??
+        req.body?.music_volume;
+      const normalized = normalizeAudioVolume(rawVol, config.General.AudioVolume ?? 100);
+      config.General.AudioVolume = normalized;
+      this.writeJSON(this.configPath, config);
+      if (GeneralConfig?.General) {
+        GeneralConfig.General.AudioVolume = normalized;
+      }
+      const sent = broadcastAudioVolume(normalized);
+      return res.json({ ok: true, audioVolume: normalized, sent });
+    });
+
+    router.post("/music/control", (req, res) => {
+      const action = String(req.body?.action || (req.body?.clearQueue ? "stop_all" : "stop"))
+        .trim()
+        .toLowerCase();
+      const sent = broadcastMusicControl(action);
+      return res.json({
+        ok: true,
+        action: action === "stop_all" || action === "clear_queue" ? "stop_all" : "stop",
+        sent,
+      });
+    });
+
+    router.get("/mediashare", (_req, res) => {
+      const config = this.readJSON(this.configPath, {});
+      const normalized = normalizeMediaShareConfig(config.MediaShare);
+      if (!config.MediaShare) {
+        config.MediaShare = normalized;
+        this.writeJSON(this.configPath, config);
+      }
+      return res.json({ ok: true, config: normalized });
+    });
+
+    router.post("/mediashare", (req, res) => {
+      const config = this.readJSON(this.configPath, {});
+      const current = normalizeMediaShareConfig(config.MediaShare);
+      const next = normalizeMediaShareConfig(req.body || {}, current);
+      config.MediaShare = next;
+      this.writeJSON(this.configPath, config);
+      if (GeneralConfig) {
+        GeneralConfig.MediaShare = { ...next };
+      }
+      const sent = broadcastMediaShareConfig(next);
+      return res.json({ ok: true, config: next, sent });
+    });
+
+    router.post("/mediashare/control", (req, res) => {
+      const body = req.body || {};
+      const action = String(body.action || "").trim().toLowerCase();
+      if (!["skip", "stop", "test"].includes(action)) {
+        return res.status(400).json({ ok: false, error: "Action harus 'test', 'skip', atau 'stop'." });
+      }
+      const sent = broadcastMediaShareControl(body);
+      return res.json({ ok: true, action, sent });
     });
 
     router.post("/accept-diamond-tracking", (req, res) => {
@@ -2460,7 +3481,7 @@ export class LocalConfigHandler {
         }
       }
 
-      this.writeJSON(this.giftsPath, gifts);
+      this.saveGifts(gifts);
       this.emitUpdate("gifts", {
         source: "handle-gift-config",
         gifts,
@@ -2542,8 +3563,43 @@ export class LocalConfigHandler {
         (image) => !apiGiftIds.has(String(image.id)),
       ).length;
 
-      this.writeJSON(this.giftsPath, nextGifts);
+      this.saveGifts(nextGifts);
       this.writeJSON(this.giftImgPath, nextImages);
+
+      // Multi-Product: also update gift list items in other existing product gift files
+      try {
+        const productFiles = readdirSync(this.rootPath).filter(
+          (f) => f.startsWith("gifts_") && f.endsWith(".json")
+        );
+        const currentActiveProductPath = this.getProductGiftsPath(this.getProductCode());
+        for (const file of productFiles) {
+          const filePath = path.resolve(this.rootPath, file);
+          if (filePath === currentActiveProductPath) continue;
+          let prodGifts = this.readJSON(filePath, []);
+          if (!Array.isArray(prodGifts)) continue;
+          let prodGiftMap = new Map(prodGifts.map((g) => [String(g.id), g]));
+          let updatedProdGifts = giftData
+            .map((item) => {
+              let id = String(item.gift_id);
+              let existing = prodGiftMap.get(id) || {};
+              return {
+                id: item.gift_id,
+                name: item.name,
+                diamond_count: item.diamond_count,
+                run_effect: String(existing.run_effect || ""),
+                run_combo: this.normalizeComboList(existing.run_combo),
+                custom_label: String(existing.custom_label || ""),
+                duration: Number(existing.duration || 0),
+                repeat_count: Math.max(1, Number(existing.repeat_count || existing.run_count || 1)),
+                run_count: Math.max(1, Number(existing.repeat_count || existing.run_count || 1)),
+              };
+            })
+            .sort((left, right) => Number(left.diamond_count || 0) - Number(right.diamond_count || 0));
+          this.writeJSON(filePath, updatedProdGifts);
+        }
+      } catch (err) {
+        console.warn("[LocalConfig] Warning updating other product gift files:", err.message);
+      }
 
       this.emitUpdate("gifts", {
         source: "update-gifts",
@@ -2593,6 +3649,9 @@ export class LocalConfigHandler {
       } else if (effectId === "spinwheel" || effectId === "wheel") {
         entry.run_effect = "spinwheel";
         entry.effect_id = "spinwheel";
+      } else if (effectId.toLowerCase() === "immune") {
+        entry.run_effect = "immune";
+        entry.effect_id = "immune";
       } else {
         let selectedEffect = this.findEffectById(effectList, effectId);
         if (!selectedEffect) {
@@ -2640,6 +3699,229 @@ export class LocalConfigHandler {
       return res.json(found || { price, run_effect: "" });
     });
 
+    const normalizeIndofinityReforward = (raw = {}) => {
+      const src = raw && typeof raw === "object" ? raw : {};
+      const pickEntry = (key) => {
+        const entry = src[key] && typeof src[key] === "object" ? src[key] : {};
+        return {
+          url: String(entry.url || "").trim(),
+          secret: String(entry.secret || "").trim(),
+        };
+      };
+      return {
+        enabled: Boolean(src.enabled),
+        saweria: pickEntry("saweria"),
+        sociabuzz: pickEntry("sociabuzz"),
+        trakteer: pickEntry("trakteer"),
+        bagibagi: pickEntry("bagibagi"),
+        tako: pickEntry("tako"),
+      };
+    };
+
+    const buildDonationRelayResponse = (relayCfg) => {
+      const cleanBase = String(relayCfg.RelayUrl || "")
+        .trim()
+        .replace(/\/+$/, "")
+        .replace(/^wss:\/\//i, "https://")
+        .replace(/^ws:\/\//i, "http://");
+      const userKey = String(relayCfg.UserKey || "").trim();
+      const secretQuery = relayCfg.WebhookSecret
+        ? `?secret=${encodeURIComponent(relayCfg.WebhookSecret)}`
+        : "";
+      const makeUrl = (platform) =>
+        cleanBase && userKey
+          ? `${cleanBase}/webhook/${platform}/${userKey}${secretQuery}`
+          : "";
+
+      return {
+        ok: true,
+        config: {
+          Enabled: Boolean(relayCfg.Enabled),
+          RelayUrl: String(relayCfg.RelayUrl || ""),
+          UserKey: userKey,
+          WebhookSecret: String(relayCfg.WebhookSecret || ""),
+          ServerSecret: String(relayCfg.ServerSecret || ""),
+          SaweriaStreamKey: String(relayCfg.SaweriaStreamKey || ""),
+          SociaBuzzChannelId: String(relayCfg.SociaBuzzChannelId || ""),
+          TrakteerOverlayToken: String(relayCfg.TrakteerOverlayToken || ""),
+          TakoOverlayKey: String(relayCfg.TakoOverlayKey || ""),
+          BagiBagiAlertboxUrl: String(relayCfg.BagiBagiAlertboxUrl || ""),
+          IndofinityReforward: normalizeIndofinityReforward(relayCfg.IndofinityReforward),
+        },
+        status: global.donationRelayClient
+          ? global.donationRelayClient.getStatus()
+          : { enabled: Boolean(relayCfg.Enabled), connected: false, state: "disabled" },
+        mediashareStatus: global.saweriaMediashareClient
+          ? global.saweriaMediashareClient.getStatus()
+          : { enabled: Boolean(relayCfg.SaweriaStreamKey), connected: false, state: "disabled" },
+        sociabuzzMediashareStatus: global.sociabuzzMediashareClient
+          ? global.sociabuzzMediashareClient.getStatus()
+          : { enabled: Boolean(relayCfg.SociaBuzzChannelId), connected: false, state: "disabled" },
+        trakteerMediashareStatus: global.trakteerMediashareClient
+          ? global.trakteerMediashareClient.getStatus()
+          : { enabled: Boolean(relayCfg.TrakteerOverlayToken), connected: false, state: "disabled" },
+        takoOverlayStatus: global.takoOverlayClient
+          ? global.takoOverlayClient.getStatus()
+          : { enabled: Boolean(relayCfg.TakoOverlayKey), connected: false, state: "disabled" },
+        webhookUrls: {
+          saweria: makeUrl("saweria"),
+          sociabuzz: makeUrl("sociabuzz"),
+          trakteer: makeUrl("trakteer"),
+          tako: makeUrl("tako"),
+          bagibagi: makeUrl("bagibagi"),
+          custom: makeUrl("custom"),
+        },
+      };
+    };
+
+    const ensureDonationRelayConfig = () => {
+      const config = this.readJSON(this.configPath, {});
+      let dirty = false;
+      if (!config.DonationRelay || typeof config.DonationRelay !== "object") {
+        config.DonationRelay = {
+          Enabled: true,
+          RelayUrl: "https://relay.sa-chaos.id",
+          UserKey: "",
+          WebhookSecret: "",
+          ServerSecret: "",
+        };
+        dirty = true;
+      }
+      if (!config.DonationRelay.RelayUrl) {
+        config.DonationRelay.RelayUrl = "https://relay.sa-chaos.id";
+        dirty = true;
+      }
+      if (!config.DonationRelay.UserKey || String(config.DonationRelay.UserKey).trim().length < 8) {
+        config.DonationRelay.UserKey = crypto.randomBytes(12).toString("hex");
+        dirty = true;
+      }
+      if (dirty) {
+        this.writeJSON(this.configPath, config);
+        this.emitUpdate("config", { source: "donation-relay-init", config });
+      }
+      return config;
+    };
+
+    router.get("/donation-relay", (_req, res) => {
+      const config = ensureDonationRelayConfig();
+      return res.json(buildDonationRelayResponse(config.DonationRelay));
+    });
+
+    router.post("/donation-relay", (req, res) => {
+      const config = ensureDonationRelayConfig();
+      const body = req.body || {};
+      const current = config.DonationRelay;
+
+      const enabledRaw = body.Enabled ?? body.enabled;
+      const enabled =
+        enabledRaw === undefined
+          ? Boolean(current.Enabled)
+          : enabledRaw === true || enabledRaw === "true" || enabledRaw === "1" || enabledRaw === 1;
+
+      const rawStreamKeyInput =
+        body.SaweriaStreamKey ?? body.saweriaStreamKey ?? current.SaweriaStreamKey ?? "";
+      const extractedStreamKey = extractSaweriaStreamKey(rawStreamKeyInput);
+
+      const rawSociaBuzzInput =
+        body.SociaBuzzChannelId ?? body.sociaBuzzChannelId ?? body.sociabuzzChannelId ?? current.SociaBuzzChannelId ?? "";
+      const extractedSociaBuzzId = extractSociaBuzzChannelId(rawSociaBuzzInput);
+
+      const rawTrakteerInput =
+        body.TrakteerOverlayToken ?? body.trakteerOverlayToken ?? current.TrakteerOverlayToken ?? "";
+      const extractedTrakteerToken = extractTrakteerOverlayToken(rawTrakteerInput);
+
+      const rawTakoInput =
+        body.TakoOverlayKey ?? body.takoOverlayKey ?? current.TakoOverlayKey ?? "";
+      const extractedTakoKey = extractTakoOverlayKey(rawTakoInput);
+
+      const rawBagiBagiUrl = String(
+        body.BagiBagiAlertboxUrl ?? body.bagiBagiAlertboxUrl ?? body.bagibagiAlertboxUrl ?? current.BagiBagiAlertboxUrl ?? ""
+      ).trim();
+      const validBagiBagiUrl = /^https?:\/\/(www\.)?bagibagi\.co\//i.test(rawBagiBagiUrl)
+        ? rawBagiBagiUrl
+        : "";
+
+      const rawReforward =
+        body.IndofinityReforward ?? body.indofinityReforward ?? current.IndofinityReforward ?? {};
+      const nextReforward = normalizeIndofinityReforward(rawReforward);
+
+      const nextRelay = {
+        Enabled: enabled,
+        RelayUrl: String(body.RelayUrl ?? body.relayUrl ?? current.RelayUrl ?? "").trim(),
+        UserKey: String(body.UserKey ?? body.userKey ?? current.UserKey ?? "").trim() || current.UserKey,
+        WebhookSecret: String(body.WebhookSecret ?? body.webhookSecret ?? current.WebhookSecret ?? "").trim(),
+        ServerSecret: String(body.ServerSecret ?? body.serverSecret ?? current.ServerSecret ?? "").trim(),
+        SaweriaStreamKey: extractedStreamKey,
+        SociaBuzzChannelId: extractedSociaBuzzId,
+        TrakteerOverlayToken: extractedTrakteerToken,
+        TakoOverlayKey: extractedTakoKey,
+        BagiBagiAlertboxUrl: validBagiBagiUrl,
+        IndofinityReforward: nextReforward,
+      };
+
+      config.DonationRelay = nextRelay;
+      this.writeJSON(this.configPath, config);
+      this.emitUpdate("config", { source: "donation-relay-save", config });
+
+      // Forward Bagibagi Alertbox URL to game via mediashare_config
+      const currentMediaShare = normalizeMediaShareConfig(config.MediaShare);
+      broadcastMediaShareConfig({
+        ...currentMediaShare,
+        bagibagiAlertboxUrl: validBagiBagiUrl,
+      });
+
+      return res.json(buildDonationRelayResponse(nextRelay));
+    });
+
+    router.post("/donation-relay/regenerate-key", (_req, res) => {
+      const config = ensureDonationRelayConfig();
+      config.DonationRelay.UserKey = crypto.randomBytes(12).toString("hex");
+      this.writeJSON(this.configPath, config);
+      this.emitUpdate("config", { source: "donation-relay-regenerate-key", config });
+
+      return res.json(buildDonationRelayResponse(config.DonationRelay));
+    });
+
+    router.post("/donation-relay/test", async (req, res) => {
+      const config = ensureDonationRelayConfig();
+      const relayCfg = config.DonationRelay;
+      const amount = Number(req.body?.amount ?? 5000);
+      const donatorName = String(req.body?.donator_name ?? "Test Donatur").trim() || "Test Donatur";
+      const message = String(req.body?.message ?? "Test dari SA-CHAOS").trim();
+      const cleanBase = String(relayCfg.RelayUrl || "")
+        .trim()
+        .replace(/\/+$/, "")
+        .replace(/^wss:\/\//i, "https://")
+        .replace(/^ws:\/\//i, "http://");
+
+      if (!cleanBase || !relayCfg.UserKey) {
+        return res.status(400).json({
+          ok: false,
+          error: "Relay URL dan User Key harus diisi terlebih dahulu.",
+        });
+      }
+
+      try {
+        const testUrl = `${cleanBase}/webhook/test/${encodeURIComponent(relayCfg.UserKey)}${
+          relayCfg.WebhookSecret ? `?secret=${encodeURIComponent(relayCfg.WebhookSecret)}` : ""
+        }`;
+        const response = await axios.post(
+          testUrl,
+          { donator_name: donatorName, amount, message },
+          { timeout: 6000 }
+        );
+        return res.json({
+          ok: true,
+          relayResponse: response.data,
+        });
+      } catch (err) {
+        return res.status(502).json({
+          ok: false,
+          error: err.response?.data?.error || err.message || "Gagal menghubungi Relay Server",
+        });
+      }
+    });
+
     return router;
   }
 
@@ -2647,6 +3929,9 @@ export class LocalConfigHandler {
     return [
       "/config/getconfig",
       "/config/product",
+      "/config/products",
+      "/config/switch-product",
+      "/config/set-product",
       "/config/gifts",
       "/config/effects",
       "/config/check-audio-path",
@@ -2658,6 +3943,10 @@ export class LocalConfigHandler {
       "/config/spinwheel/execute",
       "/config/get-saweria-effect",
       "/config/handle-general-config",
+      "/config/audio-volume",
+      "/config/music/control",
+      "/config/mediashare",
+      "/config/mediashare/control",
       "/config/handle-tiktok-config",
       "/config/tiktok/capture-cookies",
       "/config/set-game-mode",
@@ -2665,8 +3954,13 @@ export class LocalConfigHandler {
       "/config/handle-goal-config",
       "/config/handle-spinwheel-config",
       "/config/handle-saweria-config",
+      "/config/donation-relay",
+      "/config/donation-relay/regenerate-key",
+      "/config/donation-relay/test",
       "/config/update-gifts",
       "/config/update-effects",
+      "/config/excluded-effects",
+      "/config/handle-excluded-effects",
       "/config/events",
       "/config/sync-status",
       "/config/indofinity/status",
@@ -3226,7 +4520,7 @@ export class LocalConfigHandler {
       });
 
       if (giftsChanged) {
-        this.writeJSON(this.giftsPath, gifts);
+        this.saveGifts(gifts);
         changedSections.push("gifts");
         this.emitUpdate("gifts", {
           source: "effects-reconcile",
@@ -3272,7 +4566,7 @@ export class LocalConfigHandler {
 
     let nextGoalConfig = this.normalizeGoalConfig({ goals: nextGoals });
     if (JSON.stringify(goalRaw) !== JSON.stringify(nextGoalConfig)) {
-      this.writeJSON(this.goalPath, nextGoalConfig);
+      this.saveGoalConfig(nextGoalConfig);
       changedSections.push("goal");
       this.emitUpdate("goal", {
         source: "effects-reconcile",
@@ -3320,16 +4614,30 @@ export class LocalConfigHandler {
             return null;
           }
 
-          return {
+          let defaultEffectName = String(selectedEffect.name || "").trim();
+          let customLabel = String(
+            item?.custom_label || item?.customLabel || item?.custom_name || "",
+          ).trim();
+          let currentName = String(item?.name || "").trim();
+          let resolvedCustomLabel =
+            (customLabel && customLabel !== defaultEffectName ? customLabel : "") ||
+            (currentName && currentName !== defaultEffectName ? currentName : "");
+          let finalName = resolvedCustomLabel || defaultEffectName;
+
+          let entry = {
             id: String(selectedEffect.id),
-            name: String(selectedEffect.name || ""),
+            name: finalName,
           };
+          if (resolvedCustomLabel) {
+            entry.custom_label = resolvedCustomLabel;
+          }
+          return entry;
         })
         .filter((item) => item != null);
 
       if (JSON.stringify(currentEffects) !== JSON.stringify(nextSpinwheelEffects)) {
-        let nextSpinwheel = { effects: nextSpinwheelEffects };
-        this.writeJSON(this.spinwheelPath, nextSpinwheel);
+        let nextSpinwheel = { effects: nextSpinwheelEffects, settings: spinwheel?.settings || { ...DEFAULT_SPINWHEEL_SETTINGS } };
+        this.saveSpinwheelConfig(nextSpinwheel);
         changedSections.push("spinwheel");
         this.emitUpdate("spinwheel", {
           source: "effects-reconcile",
@@ -3380,6 +4688,265 @@ export class LocalConfigHandler {
     return key;
   }
 
+  applyApiLicense(apiPayload) {
+    if (!apiPayload || typeof apiPayload !== "object") return null;
+    const edition = String(apiPayload.edition || apiPayload.version || "").trim();
+    const version = String(apiPayload.version || apiPayload.edition || "").trim();
+    const rawTarget = edition || version || apiPayload.product || "";
+    if (!rawTarget) return null;
+
+    const normalizedTarget = normalizeProductKey(rawTarget);
+    this.licensedEdition = edition || version;
+    this.licensedVersion = version || edition;
+    this.licensedProduct = normalizedTarget;
+    global.licensedProduct = normalizedTarget;
+    global.licensedEdition = this.licensedEdition;
+
+    return {
+      licensedProduct: this.licensedProduct,
+      edition: this.licensedEdition,
+      version: this.licensedVersion,
+    };
+  }
+
+  isMultiProductLicense() {
+    if (!this.licensedEdition && !this.licensedVersion) return false;
+    const ed = String(this.licensedEdition || "").toUpperCase();
+    const ver = String(this.licensedVersion || "").toUpperCase();
+    return (
+      ed.includes("MULTI") ||
+      ed.includes("ALL") ||
+      ver.includes("MULTI") ||
+      ver.includes("ALL") ||
+      this.licensedProduct === "ALL"
+    );
+  }
+
+  isLicenseLocked() {
+    return Boolean(
+      this.licensedProduct &&
+        this.licensedProduct !== PRODUCT_KEYS.UNKNOWN &&
+        this.licensedProduct !== "ALL" &&
+        !this.isMultiProductLicense()
+    );
+  }
+
+  getLicensedProduct() {
+    return this.licensedProduct;
+  }
+
+  getProductGiftsPath(productKey) {
+    let key = normalizeProductKey(productKey || this.getProductCode());
+    return path.resolve(this.rootPath, `gifts_${key}.json`);
+  }
+
+  getProductGoalPath(productKey) {
+    let key = normalizeProductKey(productKey || this.getProductCode());
+    return path.resolve(this.rootPath, `gce_${key}.json`);
+  }
+
+  getProductSpinwheelPath(productKey) {
+    let key = normalizeProductKey(productKey || this.getProductCode());
+    return path.resolve(this.rootPath, `spinwheel_${key}.json`);
+  }
+
+  saveGifts(gifts, productKey = null) {
+    let targetKey = normalizeProductKey(productKey || this.getProductCode());
+    let activeKey = this.getProductCode();
+
+    if (targetKey === activeKey) {
+      this.writeJSON(this.giftsPath, gifts);
+    }
+    let perProductPath = this.getProductGiftsPath(targetKey);
+    this.writeJSON(perProductPath, gifts);
+  }
+
+  saveGoalConfig(goalConfig, productKey = null) {
+    let targetKey = normalizeProductKey(productKey || this.getProductCode());
+    let activeKey = this.getProductCode();
+    if (targetKey === activeKey) {
+      this.writeJSON(this.goalPath, goalConfig);
+    }
+    this.writeJSON(this.getProductGoalPath(targetKey), goalConfig);
+  }
+
+  saveSpinwheelConfig(spinwheelConfig, productKey = null) {
+    let targetKey = normalizeProductKey(productKey || this.getProductCode());
+    let activeKey = this.getProductCode();
+    if (targetKey === activeKey) {
+      this.writeJSON(this.spinwheelPath, spinwheelConfig);
+    }
+    this.writeJSON(this.getProductSpinwheelPath(targetKey), spinwheelConfig);
+  }
+
+  getProductExcludedEffectsPath(productKey) {
+    let key = normalizeProductKey(productKey || this.getProductCode());
+    return path.resolve(this.rootPath, `excluded_effects_${key}.json`);
+  }
+
+  getExcludedEffects(productKey = null) {
+    let targetKey = normalizeProductKey(productKey || this.getProductCode());
+    let activeKey = this.getProductCode();
+    let filePath = targetKey === activeKey ? this.excludedEffectsPath : this.getProductExcludedEffectsPath(targetKey);
+    let data = this.readJSON(filePath, null);
+    if (data === null && targetKey === activeKey) {
+      data = this.readJSON(this.getProductExcludedEffectsPath(targetKey), []);
+    }
+    if (Array.isArray(data)) return data;
+    if (data && Array.isArray(data.excludedEffects)) return data.excludedEffects;
+    return [];
+  }
+
+  saveExcludedEffects(excludedEffects, productKey = null) {
+    let targetKey = normalizeProductKey(productKey || this.getProductCode());
+    let activeKey = this.getProductCode();
+    let list = Array.isArray(excludedEffects) ? excludedEffects : [];
+
+    if (targetKey === activeKey) {
+      this.writeJSON(this.excludedEffectsPath, list);
+    }
+    this.writeJSON(this.getProductExcludedEffectsPath(targetKey), list);
+  }
+
+  async switchProduct(newProductRaw, { force = false } = {}) {
+    const newProduct = normalizeProductKey(newProductRaw);
+    if (newProduct === PRODUCT_KEYS.UNKNOWN) {
+      throw new Error(`Produk tidak dikenal: ${newProductRaw}`);
+    }
+
+    const targetPesId = normalizePesProductId(newProduct);
+    if (targetPesId) {
+      // Enforce PES RSA-verified entitlement before switching to a PES product
+      if (!pesLicenseService.isProductVerified(targetPesId)) {
+        throw new Error(
+          `Produk ${PES_PRODUCTS[targetPesId].name} belum berlisensi (🔒). Silakan login & verifikasi lisensi PES terlebih dahulu.`
+        );
+      }
+    } else if (!force && this.isLicenseLocked() && newProduct !== this.licensedProduct) {
+      const activeEditionName = this.licensedEdition || this.licensedVersion || this.licensedProduct;
+      throw new Error(
+        `Produk dikunci sesuai lisensi token aktif Anda (${activeEditionName} -> ${this.licensedProduct}). Anda tidak dapat beralih ke ${newProduct} tanpa lisensi token yang sesuai.`
+      );
+    }
+
+    const config = this.getConfig();
+    const currentProduct = this.getProductCode();
+
+    if (currentProduct === newProduct) {
+      return { status: "success", product: newProduct, message: `Sudah berada di produk ${newProduct}` };
+    }
+
+    console.log(`[LocalConfig] Switching multi-product from ${currentProduct} to ${newProduct}...`);
+
+    // 1. Simpan konfigurasi produk saat ini ke file per-product agar tidak hilang
+    let currentGifts = this.readJSON(this.giftsPath, []);
+    if (Array.isArray(currentGifts) && currentGifts.length > 0) {
+      this.writeJSON(this.getProductGiftsPath(currentProduct), currentGifts);
+      console.log(`[LocalConfig] Preserved ${currentGifts.length} gifts for product ${currentProduct}`);
+    }
+
+    let currentGoals = this.readJSON(this.goalPath, null);
+    if (currentGoals) {
+      this.writeJSON(this.getProductGoalPath(currentProduct), currentGoals);
+    }
+
+    let currentSpinwheel = this.readJSON(this.spinwheelPath, null);
+    if (currentSpinwheel) {
+      this.writeJSON(this.getProductSpinwheelPath(currentProduct), currentSpinwheel);
+    }
+
+    let currentExcluded = this.readJSON(this.excludedEffectsPath, null);
+    if (currentExcluded) {
+      this.writeJSON(this.getProductExcludedEffectsPath(currentProduct), currentExcluded);
+    }
+
+    // 2. Muat atau inisialisasi konfigurasi untuk target produk baru
+    let targetGiftsPath = this.getProductGiftsPath(newProduct);
+    let nextGifts = [];
+    if (existsSync(targetGiftsPath)) {
+      nextGifts = this.readJSON(targetGiftsPath, []);
+      console.log(`[LocalConfig] Restored ${nextGifts.length} gifts for product ${newProduct}`);
+    } else {
+      // Jika baru pertama kali beralih ke produk baru, buat template gift dengan daftar gift TikTok yang ada
+      // tetapi kosongkan efek agar siap dikonfigurasi untuk efek game baru
+      let baseGifts = Array.isArray(currentGifts) && currentGifts.length > 0 ? currentGifts : this.getGiftList(false);
+      nextGifts = baseGifts.map((gift) => ({
+        ...gift,
+        run_effect: "",
+        run_combo: [],
+        custom_label: "",
+      }));
+      this.writeJSON(targetGiftsPath, nextGifts);
+      console.log(`[LocalConfig] Initialized fresh gift template for new product ${newProduct}`);
+    }
+    this.writeJSON(this.giftsPath, nextGifts);
+
+    // Goals untuk target produk
+    let targetGoalPath = this.getProductGoalPath(newProduct);
+    if (existsSync(targetGoalPath)) {
+      this.writeJSON(this.goalPath, this.readJSON(targetGoalPath, { goals: [], id: "", effect: "" }));
+    } else {
+      this.writeJSON(this.goalPath, { goals: [], id: "", effect: "" });
+    }
+
+    // Spinwheel untuk target produk
+    let targetSpinwheelPath = this.getProductSpinwheelPath(newProduct);
+    if (existsSync(targetSpinwheelPath)) {
+      this.writeJSON(this.spinwheelPath, this.readJSON(targetSpinwheelPath, { effects: [], settings: { ...DEFAULT_SPINWHEEL_SETTINGS } }));
+    } else {
+      this.writeJSON(this.spinwheelPath, { effects: [], settings: { ...DEFAULT_SPINWHEEL_SETTINGS } });
+    }
+
+    // Excluded Effects untuk target produk
+    let targetExcludedPath = this.getProductExcludedEffectsPath(newProduct);
+    if (existsSync(targetExcludedPath)) {
+      this.writeJSON(this.excludedEffectsPath, this.readJSON(targetExcludedPath, []));
+    } else {
+      this.writeJSON(this.excludedEffectsPath, []);
+    }
+
+    // 3. Perbarui konfigurasi
+    if (!config.General) config.General = {};
+    config.General.Product = newProduct;
+    this.productCode = newProduct;
+    this.ensureConfigShape(config);
+    this.writeJSON(this.configPath, config);
+
+    // 4. Sinkronisasi efek untuk target produk dari GitHub / cache (atau registry lokal untuk PES)
+    if (targetPesId) {
+      const pesEffects = { Function: buildSaChaosEffectListForPes(targetPesId) };
+      this.writeJSON(this.effectsPath, pesEffects);
+      // Auto-start PES sidecar in background for the newly active licensed PES product
+      if (pesLicenseService.isProductVerified(targetPesId)) {
+        pesEngineService.startProduct(targetPesId).catch((err) => {
+          console.warn(`[LocalConfig] Auto-start PES sidecar (${targetPesId}) warning:`, err?.message || err);
+        });
+      }
+    } else {
+      // Stop any running PES sidecar cleanly when switching away to a non-PES game
+      if (pesEngineService.activeProduct) {
+        pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 500 }).catch(() => {});
+      }
+      try {
+        await this.syncEffectsFromGithub("product-switch");
+      } catch (err) {
+        console.warn(`[LocalConfig] Product switch effect sync warning: ${err.message}`);
+      }
+    }
+
+    // 5. Emit real-time updates ke semua client SSE
+    this.emitUpdate("config", { source: "switch-product", config, product: newProduct });
+    this.emitUpdate("gifts", { source: "switch-product", gifts: this.getGiftList(false), product: newProduct });
+    this.emitUpdate("goal", { source: "switch-product", product: newProduct });
+    this.emitUpdate("spinwheel", { source: "switch-product", product: newProduct });
+
+    return {
+      status: "success",
+      product: newProduct,
+      message: `Berhasil beralih ke produk ${newProduct}. Konfigurasi tersimpan terpisah.`,
+    };
+  }
+
   ensureConfigShape(config) {
     let changed = false;
     if (!config || typeof config !== "object" || Array.isArray(config)) {
@@ -3398,6 +4965,30 @@ export class LocalConfigHandler {
         changed = true;
       }
     });
+
+    const normalizedTraffic = normalizeTrafficDensityValue(config.General.TrafficDensity);
+    if (config.General.TrafficDensity !== normalizedTraffic) {
+      config.General.TrafficDensity = normalizedTraffic;
+      changed = true;
+    }
+
+    const normalizedPoolPatch = normalizeEntryInfoPoolPatch(
+      config.General.EnableEntryInfoPoolPatch,
+      true,
+    );
+    if (config.General.EnableEntryInfoPoolPatch !== normalizedPoolPatch) {
+      config.General.EnableEntryInfoPoolPatch = normalizedPoolPatch;
+      changed = true;
+    }
+
+    const normalizedPoolSize = normalizeEntryInfoPoolSize(
+      config.General.EntryInfoPoolSize,
+      ENTRY_INFO_POOL_DEFAULT,
+    );
+    if (config.General.EntryInfoPoolSize !== normalizedPoolSize) {
+      config.General.EntryInfoPoolSize = normalizedPoolSize;
+      changed = true;
+    }
 
     if (
       !config.RapidFire ||
@@ -3529,6 +5120,11 @@ export class LocalConfigHandler {
   }
 
   readEffects() {
+    const activePesId = normalizePesProductId(this.getProductCode());
+    if (activePesId) {
+      return { Function: buildSaChaosEffectListForPes(activePesId) };
+    }
+
     let effects = this.readJSON(this.effectsPath, { Function: [] });
     if (!effects || typeof effects !== "object" || Array.isArray(effects)) {
       effects = { Function: [] };
@@ -3857,7 +5453,7 @@ export class LocalConfigHandler {
     }
 
     let lower = raw.toLowerCase();
-    if (["random", "none", "no_effect", "spinwheel", "wheel"].includes(lower)) {
+    if (["random", "none", "no_effect", "spinwheel", "wheel", "immune"].includes(lower)) {
       return true;
     }
 

@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { SendTheEffect } from "./random.js";
+import { sendSigned } from "./security.js";
 
 export class APIHandler {
     constructor(effectDataBase, wsServer) {
@@ -219,7 +220,7 @@ export class APIHandler {
                             global.userSeed,
                             global.rngInstance
                         );
-                        clients.send(JSON.stringify(edata));
+                        sendSigned(clients, edata);
                     });
                 }
 

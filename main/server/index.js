@@ -1,5 +1,6 @@
 import "./logger.js";
 import http from "http";
+import crypto from "crypto";
 import { WebSocketServer } from "ws";
 import { Convert } from "./convert.js";
 import { argv, exit } from "process";
@@ -10,7 +11,22 @@ import { GenerateRandom, GenerateSeed, SendTheEffect } from "./random.js";
 
 import { TikTok } from "./tiktok.js";
 import { Goal } from "./goal.js";
-import { LocalConfig } from "./local-config.js";
+import { DonationRelayClient } from "./donation-relay-client.js";
+import { SaweriaMediashareClient, extractYoutubeInfo } from "./saweria-mediashare-client.js";
+import { SociaBuzzMediashareClient } from "./sociabuzz-mediashare-client.js";
+import { TrakteerMediashareClient } from "./trakteer-mediashare-client.js";
+import { TakoOverlayClient } from "./tako-overlay-client.js";
+import { evaluateMediaShareSafety } from "./mediashare-safety.js";
+import {
+  LocalConfig,
+  PRODUCT_KEYS,
+  normalizeProductKey,
+  detectProductFromGamePath,
+  normalizeTrafficDensityValue,
+  normalizeAudioVolume,
+  normalizeMediaShareConfig,
+  syncChaosModIni,
+} from "./local-config.js";
 import { verifyTokenOwner } from "./indofinity.js";
 import { startHeartbeat, getLatestHeartbeatData } from "./heartbeat.js";
 
@@ -24,8 +40,9 @@ import {
 } from "./utils.js";
 
 import { GeneralConfig, readJson, writeJson, readJsonText, APP_DATA_ROOT } from "./shared.js";
+import { sendSigned } from "./security.js";
 import { API } from "./api.js";
-import { runVelopackUpdater, checkAndSyncAutoUpdaterExe, checkAndSyncModFiles, checkAndSyncDesktopApp } from "./updater.js";
+import { runVelopackUpdater, syncModViaAutoUpdaterOrFallback, checkAndSyncDesktopApp } from "./updater.js";
 
 let wsServer;
 
@@ -36,7 +53,7 @@ let g_VersionString = "";
 
 console.log("Welcome to " + g_sVersion + " by Athallah Dzaki");
 
-let TiktokHandler, apiHandler, goalHandler, localConfigHandler;
+let TiktokHandler, apiHandler, goalHandler, localConfigHandler, donationRelayClient, saweriaMediashareClient, sociabuzzMediashareClient, trakteerMediashareClient, takoOverlayClient;
 
 let runtimeState = {
   effectDataBase: "",
@@ -53,74 +70,17 @@ class MultiWebSocketServer {
   constructor(portMappings) {
     this.servers = [];
     this.httpServers = [];
+    this.failedMappings = new Map();
+    this.portMappings = [...portMappings];
     
     // Add custom user port if it exists and is not already in the array
     let customPort = GeneralConfig?.General?.GUIWebsocketPort;
-    if (customPort && !portMappings.find(m => m.port === customPort)) {
-      portMappings.push({ name: "Custom (Config)", port: customPort });
+    if (customPort && !this.portMappings.find(m => m.port === customPort)) {
+      this.portMappings.push({ name: "Custom (Config)", port: customPort });
     }
 
-    portMappings.forEach(mapping => {
-      try {
-        const httpServer = http.createServer((req, res) => {
-          if (req.url && req.url.startsWith("/credentials")) {
-            res.setHeader("Content-Type", "application/json");
-            res.setHeader("Access-Control-Allow-Origin", "*");
-            res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-            if (req.method === "OPTIONS") {
-              res.writeHead(200);
-              return res.end();
-            }
-
-            const currentLiveUser = global.currentLiveUser || global.TiktokHandler?.indofinityStatus?.uniqueId || "";
-            const isLive = Boolean(global.isLive !== undefined ? global.isLive : global.TiktokHandler?.isLive);
-            const tokenOwner = global.tokenOwner || global.gameClientOwner || GeneralConfig?.Tiktok?.owner || "";
-            const verification = verifyTokenOwner(tokenOwner, currentLiveUser);
-
-            let userToken = "";
-            let gtaPath = GeneralConfig.General?.GTA_PATH || "";
-            if (gtaPath && existsSync(path.join(gtaPath, "ChaosMod", "token.txt"))) {
-              try {
-                userToken = readFileSync(path.join(gtaPath, "ChaosMod", "token.txt"), "utf8").trim();
-              } catch (e) {}
-            }
-
-            const payload = {
-              type: "credentials",
-              status: verification.match ? "success" : "error",
-              matched: verification.match,
-              owner: tokenOwner,
-              currentLiveUser,
-              live: isLive,
-              token: userToken,
-              message: verification.message,
-              heartbeat: getLatestHeartbeatData()
-            };
-
-            res.writeHead(verification.match ? 200 : 403);
-            return res.end(JSON.stringify(payload));
-          }
-
-          res.writeHead(404);
-          res.end("Not Found");
-        });
-
-        httpServer.on("error", (e) => {
-          // Silently handle port conflict or other bind errors
-        });
-
-        let server = new WebSocketServer({ server: httpServer });
-        this.servers.push(server);
-        this.httpServers.push(httpServer);
-
-        httpServer.listen(mapping.port, () => {
-          console.log(`[Connector Socket] Listening on port ${mapping.port} (${mapping.name})`);
-        });
-      } catch (e) {
-        // Silently handle
-      }
+    this.portMappings.forEach(mapping => {
+      this.initPort(mapping);
     });
 
     Object.defineProperty(this, 'clients', {
@@ -136,9 +96,117 @@ class MultiWebSocketServer {
     });
   }
 
+  initPort(mapping) {
+    try {
+      const httpServer = http.createServer((req, res) => {
+        if (req.url && req.url.startsWith("/credentials")) {
+          res.setHeader("Content-Type", "application/json");
+          res.setHeader("Access-Control-Allow-Origin", "*");
+          res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+          res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+          if (req.method === "OPTIONS") {
+            res.writeHead(200);
+            return res.end();
+          }
+
+          const currentLiveUser = global.currentLiveUser || global.TiktokHandler?.indofinityStatus?.uniqueId || "";
+          const isLive = Boolean(global.isLive !== undefined ? global.isLive : global.TiktokHandler?.isLive);
+          const tokenOwner = global.tokenOwner || global.gameClientOwner || GeneralConfig?.Tiktok?.owner || "";
+          const verification = verifyTokenOwner(tokenOwner, currentLiveUser);
+
+          let userToken = "";
+          let gtaPath = GeneralConfig.General?.GTA_PATH || "";
+          if (gtaPath && existsSync(path.join(gtaPath, "ChaosMod", "token.txt"))) {
+            try {
+              userToken = readFileSync(path.join(gtaPath, "ChaosMod", "token.txt"), "utf8").trim();
+            } catch (e) {}
+          }
+
+          const payload = {
+            type: "credentials",
+            status: verification.match ? "success" : "error",
+            matched: verification.match,
+            owner: tokenOwner,
+            currentLiveUser,
+            live: isLive,
+            token: userToken,
+            message: verification.message,
+            heartbeat: getLatestHeartbeatData()
+          };
+
+          res.writeHead(verification.match ? 200 : 403);
+          return res.end(JSON.stringify(payload));
+        }
+
+        res.writeHead(404);
+        res.end("Not Found");
+      });
+
+      httpServer.on("error", (e) => {
+        console.warn(`[Connector Socket] Failed to bind HTTP server on port ${mapping.port} (${mapping.name}): ${e.message}`);
+        this.failedMappings.set(mapping.port, { mapping, code: e.code, message: e.message });
+        global.failedConnectorPorts = Array.from(this.failedMappings.values());
+      });
+
+      let server = new WebSocketServer({ server: httpServer });
+      server.connectorMapping = mapping;
+
+      server.on("error", (e) => {
+        console.warn(`[Connector Socket] WebSocketServer error on port ${mapping.port} (${mapping.name}): ${e.message}`);
+      });
+
+      server.on("connection", (client) => {
+        client.connectorMapping = mapping;
+      });
+      this.servers.push(server);
+      this.httpServers.push(httpServer);
+
+      httpServer.listen(mapping.port, () => {
+        console.log(`[Connector Socket] Listening on port ${mapping.port} (${mapping.name})`);
+        this.failedMappings.delete(mapping.port);
+        global.failedConnectorPorts = Array.from(this.failedMappings.values());
+      });
+    } catch (e) {
+      console.warn(`[Connector Socket] Exception setting up port ${mapping.port} (${mapping.name}): ${e.message}`);
+      this.failedMappings.set(mapping.port, { mapping, code: e.code || 'UNKNOWN', message: e.message });
+      global.failedConnectorPorts = Array.from(this.failedMappings.values());
+    }
+  }
+
+  retryFailedPorts() {
+    if (this.failedMappings.size === 0) return;
+    console.log(`[Connector Socket] Retrying ${this.failedMappings.size} failed port(s)...`);
+    const toRetry = Array.from(this.failedMappings.values());
+    toRetry.forEach(({ mapping }) => {
+      this.initPort(mapping);
+    });
+  }
+
   on(event, callback) {
     this.servers.forEach(server => server.on(event, callback));
   }
+}
+
+export async function repairWinNATAndRetry() {
+  const { exec } = await import("child_process");
+  return new Promise((resolve) => {
+    const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process cmd -ArgumentList '/c net stop winnat && net start winnat' -Verb RunAs -WindowStyle Hidden"`;
+    exec(cmd, (error) => {
+      if (error) {
+        console.warn(`[Connector Socket] WinNAT restart cancelled or failed:`, error.message);
+        resolve({ success: false, error: error.message });
+      } else {
+        console.log(`[Connector Socket] WinNAT restart triggered via UAC. Retrying failed ports in 3.5s...`);
+        setTimeout(() => {
+          if (global.wsServerInstance && typeof global.wsServerInstance.retryFailedPorts === "function") {
+            global.wsServerInstance.retryFailedPorts();
+          }
+          resolve({ success: true });
+        }, 3500);
+      }
+    });
+  });
 }
 
 async function StartServer() {
@@ -190,23 +258,26 @@ async function StartServer() {
     if (gtaPath == "empty") {
       GeneralConfig.General.GTA_PATH = "empty";
     } else {
-      if (gtaPath.toLowerCase().endsWith("sanandreas.exe")) {
-        GeneralConfig.General.Product = "SA-CHAOS-DE";
-      } else {
-        GeneralConfig.General.Product = "SA-CHAOS-CLASSIC";
-      }
-      GeneralConfig.General.GTA_PATH = gtaPath.replace(/\\(gta_sa\.exe|SanAndreas\.exe)$/i, "");
+      const { product: detected, cleanPath } = detectProductFromGamePath(gtaPath);
+      GeneralConfig.General.Product =
+        detected !== PRODUCT_KEYS.UNKNOWN ? detected : PRODUCT_KEYS.CLASSIC;
+      GeneralConfig.General.GTA_PATH = cleanPath;
     }
     writeJson(path.join(APP_DATA_ROOT, "config.json"), GeneralConfig);
-    console.log("GTA SA Has Been set to: " + GeneralConfig.General.GTA_PATH);
+    console.log("Game Path Has Been set to: " + GeneralConfig.General.GTA_PATH);
   }
 
   if (GeneralConfig.General?.GTA_PATH && GeneralConfig.General.GTA_PATH !== "empty") {
-    checkAndSyncAutoUpdaterExe(GeneralConfig.General.GTA_PATH).catch((err) => {
-      console.error("[StartServer] AutoUpdater sync error:", err);
-    });
-    checkAndSyncModFiles(GeneralConfig.General.GTA_PATH).catch((err) => {
-      console.error("[StartServer] Mod sync error:", err);
+    if (normalizeProductKey(GeneralConfig.General?.Product) === PRODUCT_KEYS.DE) {
+      syncChaosModIni(GeneralConfig.General.GTA_PATH, {
+        trafficDensity: GeneralConfig.General.TrafficDensity,
+      });
+    }
+    syncModViaAutoUpdaterOrFallback(GeneralConfig.General.GTA_PATH, {
+      allowPromptOnInvalid: true,
+      windowsHide: true
+    }).catch((err) => {
+      console.error("[StartServer] Mod/AutoUpdater sync error:", err);
     });
   }
 
@@ -286,6 +357,25 @@ async function StartServer() {
           message: verification.message,
           heartbeat: getLatestHeartbeatData()
         }));
+
+        if (verification.match && normalizeProductKey(GeneralConfig?.General?.Product) === PRODUCT_KEYS.DE) {
+          const mediaShareCfg = {
+            ...normalizeMediaShareConfig(GeneralConfig?.MediaShare),
+            bagibagiAlertboxUrl: String(GeneralConfig?.DonationRelay?.BagiBagiAlertboxUrl || "").trim(),
+          };
+          sendSigned(ws, {
+            type: "set_config",
+            data: {
+              trafficDensity: normalizeTrafficDensityValue(GeneralConfig?.General?.TrafficDensity),
+              audioVolume: normalizeAudioVolume(GeneralConfig?.General?.AudioVolume, 100),
+              mediashare: mediaShareCfg,
+            },
+          });
+          sendSigned(ws, {
+            type: "mediashare_config",
+            data: mediaShareCfg,
+          });
+        }
       } catch (e) {
         // Silently ignore URL parsing errors
       }
@@ -343,6 +433,25 @@ async function StartServer() {
           message: verification.message,
           heartbeat: getLatestHeartbeatData()
         }));
+
+        if (verification.match && normalizeProductKey(GeneralConfig?.General?.Product) === PRODUCT_KEYS.DE) {
+          const mediaShareCfg = {
+            ...normalizeMediaShareConfig(GeneralConfig?.MediaShare),
+            bagibagiAlertboxUrl: String(GeneralConfig?.DonationRelay?.BagiBagiAlertboxUrl || "").trim(),
+          };
+          sendSigned(ws, {
+            type: "set_config",
+            data: {
+              trafficDensity: normalizeTrafficDensityValue(GeneralConfig?.General?.TrafficDensity),
+              audioVolume: normalizeAudioVolume(GeneralConfig?.General?.AudioVolume, 100),
+              mediashare: mediaShareCfg,
+            },
+          });
+          sendSigned(ws, {
+            type: "mediashare_config",
+            data: mediaShareCfg,
+          });
+        }
         return;
       }
 
@@ -366,7 +475,7 @@ async function StartServer() {
           } else {
             wsServer.clients.forEach((clients) => {
               let data = SendTheEffect(effect, global.userSeed, global.rngInstance);
-              clients.send(JSON.stringify(data));
+              sendSigned(clients, data);
             });
           }
         }
@@ -452,6 +561,236 @@ async function StartServer() {
     }
   }
 
+  let relayConfigDirty = false;
+  if (!GeneralConfig.DonationRelay || typeof GeneralConfig.DonationRelay !== "object") {
+    GeneralConfig.DonationRelay = {
+      Enabled: true,
+      RelayUrl: "https://relay.sa-chaos.id",
+      UserKey: "",
+      WebhookSecret: "",
+      ServerSecret: "",
+    };
+    relayConfigDirty = true;
+  }
+  if (!GeneralConfig.DonationRelay.RelayUrl) {
+    GeneralConfig.DonationRelay.RelayUrl = "https://relay.sa-chaos.id";
+    relayConfigDirty = true;
+  }
+  if (!GeneralConfig.DonationRelay.UserKey || String(GeneralConfig.DonationRelay.UserKey).trim().length < 8) {
+    GeneralConfig.DonationRelay.UserKey = crypto.randomBytes(12).toString("hex");
+    relayConfigDirty = true;
+  }
+  if (relayConfigDirty) {
+    try {
+      const cfgPath = path.join(APP_DATA_ROOT, "config.json");
+      const diskCfg = readJson(cfgPath, {});
+      diskCfg.DonationRelay = { ...GeneralConfig.DonationRelay };
+      writeJson(cfgPath, diskCfg);
+    } catch (err) {
+      console.warn("[DonationRelay] Failed to persist default config:", err.message);
+    }
+  }
+
+  const recentDonationEffects = new Map();
+  const recentMediaShares = new Map();
+
+  // Exposed globally so IndoFinity WS echo (after reforwarding) never double-triggers the same donation
+  global.claimDonationEffectOnce = (donation) => {
+    if (!donation) return false;
+    const amount = Number(donation.amount ?? donation.amount_raw ?? 0) || 0;
+    if (amount <= 0) return false;
+    const now = Date.now();
+    for (const [k, exp] of recentDonationEffects.entries()) {
+      if (exp <= now) recentDonationEffects.delete(k);
+    }
+    const platform = String(donation.platform || donation.source || "donation").toLowerCase();
+    const donor = String(
+      donation.donator_name || donation.nickname || donation.uniqueId || donation.name || donation.sender || ""
+    )
+      .trim()
+      .toLowerCase();
+    const isTestPayload =
+      /^test[-_]/i.test(String(donation.id || "")) ||
+      String(donation.id || "") === "00000000-0000-0000-0000-000000000000" ||
+      /this is a fake message|ini hanya test notifikasi|stream test/i.test(
+        `${donation.message || ""} ${donor}`
+      );
+    const idKey = !isTestPayload && donation.id ? `id:${platform}:${donation.id}` : "";
+    const sigKey = `sig:${donor}:${amount}`;
+    if ((idKey && recentDonationEffects.has(idKey)) || recentDonationEffects.has(sigKey)) {
+      return false;
+    }
+    if (idKey) recentDonationEffects.set(idKey, now + 5 * 60 * 1000);
+    // Test payloads only use a short 3s window (blocks IndoFinity echo, allows repeated Test clicks)
+    recentDonationEffects.set(sigKey, now + (isTestPayload ? 3000 : 15 * 1000));
+    return true;
+  };
+
+  const triggerDonationEffectOnly = (sourceLabel, donation) => {
+    if (!donation) return;
+    if (!global.claimDonationEffectOnce(donation)) return;
+
+    if (TiktokHandler && typeof TiktokHandler.onDonation === "function") {
+      TiktokHandler.onDonation(donation);
+    } else {
+      console.warn(`[${sourceLabel}] Donation received, but TiktokHandler is not initialized.`);
+    }
+  };
+
+  const dispatchYouTubeMediaShareToDE = (sourceLabel, record) => {
+    const targetUrl = String(record?.mediaUrl || record?.youtubeUrl || "").trim();
+    if (!record || (!record.youtubeId && !targetUrl)) return;
+
+    // Deduplicate MediaShare across sources
+    const now = Date.now();
+    for (const [k, exp] of recentMediaShares.entries()) {
+      if (exp <= now) recentMediaShares.delete(k);
+    }
+    const msKey = `${String(record.platform || sourceLabel).toLowerCase()}:${record.id || record.youtubeId || targetUrl}`;
+    if (recentMediaShares.has(msKey)) return;
+    recentMediaShares.set(msKey, now + 5 * 60 * 1000);
+
+    const activeProduct = normalizeProductKey(GeneralConfig?.General?.Product);
+    if (activeProduct !== PRODUCT_KEYS.DE) {
+      console.log(
+        `[${sourceLabel}] MediaShare (${record.mediaType || "media"}) diterima, tetapi MediaShare hanya aktif untuk Definitive Edition (produk aktif: ${activeProduct}).`
+      );
+      return;
+    }
+
+    if (typeof global.isImmuneActive === "function" && global.isImmuneActive()) {
+      console.log(`[${sourceLabel}] Diabaikan karena mode Immune sedang aktif.`);
+      return;
+    }
+
+    const mediaShareCfg = normalizeMediaShareConfig(GeneralConfig?.MediaShare);
+    const safety = evaluateMediaShareSafety(record, mediaShareCfg);
+    if (!safety.allowed) {
+      console.warn(
+        `[Anti-NSFW BLOCKED] [${sourceLabel}] MediaShare diblokir: ${safety.reason} | Donatur: ${record.donator_name || "Anonim"} | URL: ${targetUrl}`
+      );
+      return;
+    }
+
+    const clipDurationMs =
+      record.end > record.start
+        ? Math.max(5000, (record.end - record.start) * 1000)
+        : record.durationSec > 0
+        ? Math.max(5000, record.durationSec * 1000)
+        : 60000;
+
+    const finalUrl = record.youtubeId
+      ? record.start > 0
+        ? `https://www.youtube.com/watch?v=${record.youtubeId}&t=${Math.floor(record.start)}s`
+        : record.youtubeUrl || `https://www.youtube.com/watch?v=${record.youtubeId}`
+      : targetUrl;
+
+    const mediaSharePayload = {
+      type: "mediashare_control",
+      data: {
+        action: "test",
+        url: finalUrl,
+        mediaType: record.mediaType || (record.youtubeId ? "youtube" : "media"),
+        sender: record.donator_name || "Donatur",
+        title: record.amount > 0 ? `Rp ${Number(record.amount).toLocaleString("id-ID")}` : sourceLabel,
+        message: record.message || "",
+        durationMs: clipDurationMs,
+      },
+    };
+
+    if (wsServer && wsServer.clients) {
+      wsServer.clients.forEach((client) => {
+        try {
+          sendSigned(client, mediaSharePayload);
+        } catch (e) {}
+      });
+    }
+    console.log(
+      `[${sourceLabel}] Mengirim MediaShare (${mediaSharePayload.data.mediaType}) ke DE: ${finalUrl} dari ${record.donator_name} (${Math.round(clipDurationMs / 1000)}s)`
+    );
+  };
+
+  // Flow: Alert -> Langsung Efek | Mediashare -> Efek -> Show Mediashare
+  const dispatchMediaShareWithEffect = (sourceLabel, record) => {
+    if (!record) return;
+    triggerDonationEffectOnly(sourceLabel, {
+      platform: record.platform || sourceLabel.toLowerCase(),
+      id: record.id,
+      donator_name: record.donator_name || "Donatur",
+      nickname: record.donator_name || "Donatur",
+      uniqueId: record.donator_name || "Donatur",
+      amount: Number(record.amount || 0),
+      amount_raw: Number(record.amount || 0),
+      message: record.message || "",
+    });
+    dispatchYouTubeMediaShareToDE(sourceLabel, record);
+  };
+
+  const dispatchDonationAlertEffect = (sourceLabel, donation) => {
+    if (!donation) return;
+    triggerDonationEffectOnly(sourceLabel, donation);
+
+    // If incoming webhook relay payload also carries media (YouTube, TikTok, IG, Voice, etc.), show MediaShare right after Effect
+    const mediaObj = donation.media || donation.etc?.media || null;
+    if (mediaObj) {
+      const yt = extractYoutubeInfo(mediaObj, donation.message || "");
+      const mediaUrl = String(
+        yt.youtubeUrl ||
+          yt.rawSrc ||
+          (typeof mediaObj === "string" ? mediaObj : mediaObj?.url || mediaObj?.src || "")
+      ).trim();
+      if (yt.videoId || mediaUrl) {
+        dispatchYouTubeMediaShareToDE(sourceLabel, {
+          platform: donation.platform || sourceLabel.toLowerCase(),
+          id: donation.id || `ms_${Date.now()}`,
+          donator_name: donation.donator_name || donation.nickname || "Donatur",
+          amount: Number(donation.amount ?? donation.amount_raw ?? 0) || 0,
+          message: donation.message || "",
+          youtubeUrl: yt.youtubeUrl || "",
+          youtubeId: yt.videoId || "",
+          mediaUrl,
+          mediaType: yt.videoId ? "youtube" : String(mediaObj?.type || yt.mediaTag || "media").toLowerCase(),
+          start: yt.start,
+          end: yt.end,
+        });
+      }
+    }
+  };
+
+  donationRelayClient = new DonationRelayClient({
+    config: GeneralConfig.DonationRelay,
+    onDonation: (donation) => dispatchDonationAlertEffect("DonationRelay", donation),
+  });
+  global.donationRelayClient = donationRelayClient;
+
+  saweriaMediashareClient = new SaweriaMediashareClient({
+    streamKey: GeneralConfig.DonationRelay?.SaweriaStreamKey || "",
+    onMediaShare: (record) => dispatchMediaShareWithEffect("SaweriaMediashare", record),
+    onDonation: (donation) => dispatchDonationAlertEffect("SaweriaOverlay", donation),
+  });
+  global.saweriaMediashareClient = saweriaMediashareClient;
+
+  sociabuzzMediashareClient = new SociaBuzzMediashareClient({
+    channelId: GeneralConfig.DonationRelay?.SociaBuzzChannelId || "",
+    onMediaShare: (record) => dispatchMediaShareWithEffect("SociaBuzzMediashare", record),
+    onDonation: (donation) => dispatchDonationAlertEffect("SociaBuzzOverlay", donation),
+  });
+  global.sociabuzzMediashareClient = sociabuzzMediashareClient;
+
+  trakteerMediashareClient = new TrakteerMediashareClient({
+    token: GeneralConfig.DonationRelay?.TrakteerOverlayToken || "",
+    onMediaShare: (record) => dispatchMediaShareWithEffect("TrakteerMediashare", record),
+    onDonation: (donation) => dispatchDonationAlertEffect("TrakteerOverlay", donation),
+  });
+  global.trakteerMediashareClient = trakteerMediashareClient;
+
+  takoOverlayClient = new TakoOverlayClient({
+    overlayKey: GeneralConfig.DonationRelay?.TakoOverlayKey || "",
+    onMediaShare: (record) => dispatchMediaShareWithEffect("TakoMediashare", record),
+    onDonation: (donation) => dispatchDonationAlertEffect("TakoOverlay", donation),
+  });
+  global.takoOverlayClient = takoOverlayClient;
+
   console.log("Server Started!");
 
   runtimeState.goalConfig = loadGoalConfigFromDisk();
@@ -496,7 +835,7 @@ async function StartServer() {
           } else {
             wsServer.clients.forEach((clients) => {
               let data = SendTheEffect(effect, global.userSeed, global.rngInstance);
-              clients.send(JSON.stringify(data));
+              sendSigned(clients, data);
             });
           }
         } else {
@@ -588,7 +927,7 @@ function deepReplaceInPlace(target, source) {
   });
 }
 
-function applyRuntimeConfig(nextConfig) {
+function applyRuntimeConfig(nextConfig, source = "") {
   if (!nextConfig || typeof nextConfig !== "object" || Array.isArray(nextConfig)) {
     return;
   }
@@ -596,8 +935,29 @@ function applyRuntimeConfig(nextConfig) {
   deepReplaceInPlace(GeneralConfig, nextConfig);
   ValidateConfig(GeneralConfig);
 
-  if (TiktokHandler && typeof TiktokHandler.reloadConfigFromGeneral === "function") {
+  const isRelayOnlyUpdate = String(source || "").startsWith("donation-relay-");
+  if (!isRelayOnlyUpdate && TiktokHandler && typeof TiktokHandler.reloadConfigFromGeneral === "function") {
     TiktokHandler.reloadConfigFromGeneral();
+  }
+
+  if (donationRelayClient && typeof donationRelayClient.updateConfig === "function") {
+    donationRelayClient.updateConfig(GeneralConfig.DonationRelay || {});
+  }
+
+  if (saweriaMediashareClient && typeof saweriaMediashareClient.updateStreamKey === "function") {
+    saweriaMediashareClient.updateStreamKey(GeneralConfig.DonationRelay?.SaweriaStreamKey || "");
+  }
+
+  if (sociabuzzMediashareClient && typeof sociabuzzMediashareClient.updateChannelId === "function") {
+    sociabuzzMediashareClient.updateChannelId(GeneralConfig.DonationRelay?.SociaBuzzChannelId || "");
+  }
+
+  if (trakteerMediashareClient && typeof trakteerMediashareClient.updateToken === "function") {
+    trakteerMediashareClient.updateToken(GeneralConfig.DonationRelay?.TrakteerOverlayToken || "");
+  }
+
+  if (takoOverlayClient && typeof takoOverlayClient.updateOverlayKey === "function") {
+    takoOverlayClient.updateOverlayKey(GeneralConfig.DonationRelay?.TakoOverlayKey || "");
   }
 }
 
@@ -661,7 +1021,7 @@ async function setupLocalConfigBridge() {
     serverVersion: "1.0.3",
     onConfigChanged: (payload) => {
       if (payload && payload.config) {
-        applyRuntimeConfig(payload.config);
+        applyRuntimeConfig(payload.config, payload.source);
       }
     },
     onEffectsChanged: (payload) => {
@@ -686,7 +1046,7 @@ async function setupLocalConfigBridge() {
       } else if (wsServer && wsServer.clients) {
         wsServer.clients.forEach((client) => {
           let data = SendTheEffect(effect, global.userSeed, global.rngInstance);
-          client.send(JSON.stringify(data));
+          sendSigned(client, data);
         });
       }
     },

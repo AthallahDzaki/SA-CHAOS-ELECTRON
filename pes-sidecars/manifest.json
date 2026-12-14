@@ -1,0 +1,20 @@
+{
+  "updatedAt": "2026-12-14T08:55:01.403Z",
+  "files": {
+    "pes6": {
+      "file": "SA_CHAOS_PES6.exe",
+      "sha256": "eb7c529b8b944dfe29e9de212822d7bb261b83a108b770ed7e7c19e48fe45e6d",
+      "size": 10313617
+    },
+    "pes13": {
+      "file": "SA_CHAOS_PES13.exe",
+      "sha256": "eab80e1f6274789db1e40147b08de81dd7cc1ef84b069aa7f35d65e70e18020d",
+      "size": 10339575
+    },
+    "pes21": {
+      "file": "SA_CHAOS_PES21.exe",
+      "sha256": "8344755f97db2d18b3a6a6b2ef66a6222e2ede94c5a363e68a0b740b9565d430",
+      "size": 10143021
+    }
+  }
+}

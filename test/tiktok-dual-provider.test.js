@@ -33,6 +33,7 @@ import { GeneralConfig } from "../main/server/shared.js";
 import {
   CustomTikTokConnector,
   createCustomSignerApiClient,
+  normalizeTikTokEvent,
 } from "../main/server/custom-tiktok-connector.js";
 import { TikTokProviderManager } from "../main/server/tiktok-provider-manager.js";
 
@@ -477,4 +478,67 @@ test("G. License Owner deduplication: repeated updateLicenseOwner calls do not r
   try {
     if (fs.existsSync(testStoragePath)) fs.unlinkSync(testStoragePath);
   } catch {}
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite H: Protobuf v2.5+ Event Normalization (Gift & Chat)
+// ─────────────────────────────────────────────────────────────────────────────
+test("H. Event Normalization: tiktok-live-connector v2.5+ gift and chat payloads map cleanly to SA-CHAOS schema", () => {
+  const rawGift = {
+    common: { msgId: "7450000111222333" },
+    giftId: "10716",
+    repeatCount: 3,
+    repeatEnd: 1,
+    groupId: "99887766",
+    user: {
+      idStr: "123456789",
+      displayId: "donatur_keren",
+      nickname: "Donatur Keren",
+      avatarThumb: { urlList: ["https://cdn.example/avatar.png"] },
+    },
+    gift: {
+      id: "10716",
+      name: "Blow a kiss",
+      describe: "Sent Blow a kiss",
+      diamondCount: 5,
+      type: 1,
+      icon: { urlList: ["https://cdn.example/gift.png"] },
+    },
+  };
+
+  const gift = normalizeTikTokEvent("gift", rawGift);
+  assert.equal(gift.uniqueId, "donatur_keren");
+  assert.equal(gift.user.uniqueId, "donatur_keren");
+  assert.equal(gift.nickname, "Donatur Keren");
+  assert.equal(gift.userId, "123456789");
+  assert.equal(gift.msgId, "7450000111222333");
+  assert.equal(gift.giftId, "10716");
+  assert.equal(gift.giftName, "Blow a kiss");
+  assert.equal(gift.describe, "Sent Blow a kiss");
+  assert.equal(gift.diamondCount, 5);
+  assert.equal(gift.giftType, 1);
+  assert.equal(gift.repeatCount, 3);
+  assert.equal(gift.repeatEnd, true);
+  assert.equal(gift.groupId, "99887766");
+  assert.equal(gift.giftPictureUrl, "https://cdn.example/gift.png");
+  assert.equal(gift.profilePictureUrl, "https://cdn.example/avatar.png");
+
+  const rawChat = {
+    common: { msgId: "7450000999888777" },
+    content: "putar dQw4w9WgXcQ",
+    user: {
+      idStr: "555666777",
+      displayId: "penonton_aktif",
+      nickname: "Penonton Aktif",
+    },
+  };
+
+  const chat = normalizeTikTokEvent("chat", rawChat);
+  assert.equal(chat.uniqueId, "penonton_aktif");
+  assert.equal(chat.user.uniqueId, "penonton_aktif");
+  assert.equal(chat.nickname, "Penonton Aktif");
+  assert.equal(chat.msgId, "7450000999888777");
+  assert.equal(chat.comment, "putar dQw4w9WgXcQ");
+  assert.equal(chat.message, "putar dQw4w9WgXcQ");
+  assert.equal(chat.content, "putar dQw4w9WgXcQ");
 });

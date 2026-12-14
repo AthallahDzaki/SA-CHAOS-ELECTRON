@@ -1,0 +1,16 @@
+[Unit]
+Description=SA-CHAOS Donation Webhook Relay Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/sa-chaos-donation-relay
+ExecStart=/usr/bin/node /opt/sa-chaos-donation-relay/server.js
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+Environment=PORT=8790
+Environment=HOST=127.0.0.1
+
+[Install]
+WantedBy=multi-user.target

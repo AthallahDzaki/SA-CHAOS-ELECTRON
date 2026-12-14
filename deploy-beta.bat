@@ -50,7 +50,7 @@ if exist "dist\win-unpacked\resources\app.asar.unpacked\node_modules\velopack\bi
 call vpk pack -u SA-CHAOS -v %APP_VERSION% -p dist\win-unpacked -e SA-CHAOS.exe -o Beta -c beta --exclude "(.*\.pdb|.*VfusionNix|.*VfusionMac)"
 if %ERRORLEVEL% NEQ 0 (
     echo.
-    echo [ERROR] Gagal melakukan packaging dengan Velopack (Beta Channel)
+    echo [ERROR] Gagal melakukan packaging dengan Velopack [Beta Channel]
     pause
     exit /b %ERRORLEVEL%
 )

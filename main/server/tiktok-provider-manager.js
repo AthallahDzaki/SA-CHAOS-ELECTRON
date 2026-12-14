@@ -58,7 +58,22 @@ export class TikTokProviderManager {
         this.liveMonitor.handleLiveEnded();
         this._startOfflineMonitoringIfNeeded();
       },
-      onStatusChanged: (status) => this._emitStatusUpdate(),
+      onStatusChanged: (status) => {
+        if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.handler) {
+          const connected = status === CONNECTION_STATUS.CONNECTED;
+          if (connected) {
+            this.handler.isLive = true;
+            global.isLive = true;
+            if (typeof this.handler.setOwnerMismatch === "function") {
+              this.handler.setOwnerMismatch(false, "");
+            }
+          } else if (status === CONNECTION_STATUS.WAITING_FOR_LIVE || status === CONNECTION_STATUS.DISCONNECTED) {
+            this.handler.isLive = false;
+            global.isLive = false;
+          }
+        }
+        this._emitStatusUpdate();
+      },
     });
 
     this._initialized = false;
@@ -195,6 +210,19 @@ export class TikTokProviderManager {
 
     // Guard: No-op if target provider is already active and initialized
     if (this.activeProvider === normalized && this._initialized) {
+      if (
+        normalized === TIKTOK_PROVIDERS.CUSTOM_BETA &&
+        !this.customConnector.isConnected() &&
+        !this.customConnector._isConnecting
+      ) {
+        this._isSwitching = true;
+        try {
+          await this._activateProvider(normalized);
+          this._emitStatusUpdate();
+        } finally {
+          this._isSwitching = false;
+        }
+      }
       return;
     }
 

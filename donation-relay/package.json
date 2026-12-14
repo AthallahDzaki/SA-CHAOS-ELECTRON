@@ -1,0 +1,15 @@
+{
+  "name": "sa-chaos-donation-relay",
+  "version": "1.0.0",
+  "description": "Standalone Webhook-to-WebSocket Donation Relay Server for Saweria, SociaBuzz, Trakteer, Tako, and Bagibagi",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "ws": "^8.18.0"
+  }
+}

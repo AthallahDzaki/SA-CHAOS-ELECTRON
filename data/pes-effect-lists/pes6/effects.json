@@ -1,0 +1,263 @@
+{
+    "Function": [
+        {
+            "category": "Special",
+            "name": "Immune",
+            "description": "Immune",
+            "id": "immune",
+            "exclusive": false
+        },
+        {
+            "category": "Wasit & Kartu",
+            "name": "Foul (Pelanggaran)",
+            "description": "foul",
+            "id": "foul",
+            "exclusive": false
+        },
+        {
+            "category": "Wasit & Kartu",
+            "name": "Kartu Kuning",
+            "description": "yellow_card",
+            "id": "yellow_card",
+            "exclusive": false
+        },
+        {
+            "category": "Wasit & Kartu",
+            "name": "Kartu Merah",
+            "description": "red_card",
+            "id": "red_card",
+            "exclusive": false
+        },
+        {
+            "category": "Wasit & Kartu",
+            "name": "Penalti (Lawan)",
+            "description": "penalty",
+            "id": "penalty",
+            "exclusive": false
+        },
+        {
+            "category": "Wasit & Kartu",
+            "name": "Penalti (Untuk Tim)",
+            "description": "penalty_for",
+            "id": "penalty_for",
+            "exclusive": false
+        },
+        {
+            "category": "Set-Piece",
+            "name": "Offside",
+            "description": "offside",
+            "id": "offside",
+            "exclusive": false
+        },
+        {
+            "category": "Set-Piece",
+            "name": "Tendangan Sudut (Home)",
+            "description": "corner",
+            "id": "corner",
+            "exclusive": false
+        },
+        {
+            "category": "Set-Piece",
+            "name": "Tendangan Sudut (Away)",
+            "description": "corner_away",
+            "id": "corner_away",
+            "exclusive": false
+        },
+        {
+            "category": "Set-Piece",
+            "name": "Tendangan Bebas",
+            "description": "free_kick",
+            "id": "free_kick",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Gol (Auto)",
+            "description": "goal",
+            "id": "goal",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Gol Bunuh Diri",
+            "description": "own_goal",
+            "id": "own_goal",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Gol Home",
+            "description": "goal_home",
+            "id": "goal_home",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Gol Away",
+            "description": "goal_away",
+            "id": "goal_away",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Ganti Pemain Terbaik → Terburuk",
+            "description": "sub_best_to_worst",
+            "id": "sub_best_to_worst",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Ganti Pemain Terburuk → Terbaik",
+            "description": "sub_worst_to_best",
+            "id": "sub_worst_to_best",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Akhiri Pertandingan",
+            "description": "end_match",
+            "id": "end_match",
+            "exclusive": false
+        },
+        {
+            "category": "Gol & Match",
+            "name": "Rematch (Penuh di PES 21)",
+            "description": "rematch",
+            "id": "rematch",
+            "exclusive": false
+        },
+        {
+            "category": "Stamina",
+            "name": "Kuras Stamina",
+            "description": "drain_stamina",
+            "id": "drain_stamina",
+            "exclusive": false
+        },
+        {
+            "category": "Stamina",
+            "name": "Stamina Penuh",
+            "description": "full_stamina",
+            "id": "full_stamina",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Chaos",
+            "name": "Bola Terbang (Launch)",
+            "description": "ball_launch",
+            "id": "ball_launch",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Chaos",
+            "name": "Bola Kabur (Runaway)",
+            "description": "ball_runaway",
+            "id": "ball_runaway",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Chaos",
+            "name": "Bola Teleport",
+            "description": "ball_teleport",
+            "id": "ball_teleport",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Gravity",
+            "name": "Bola Berat (3.2x)",
+            "description": "ball_heavy",
+            "id": "ball_heavy",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Gravity",
+            "name": "Bola Ringan / Bulan (0.22x)",
+            "description": "ball_light",
+            "id": "ball_light",
+            "exclusive": false
+        },
+        {
+            "category": "Ball Gravity",
+            "name": "Gravitasi Bola Normal (1.0x)",
+            "description": "ball_normal",
+            "id": "ball_normal",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Bola Raksasa",
+            "description": "ball_big",
+            "id": "ball_big",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Bola Mini",
+            "description": "ball_small",
+            "id": "ball_small",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Ukuran Bola Normal",
+            "description": "ball_size_normal",
+            "id": "ball_size_normal",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Pemain Raksasa",
+            "description": "players_big",
+            "id": "players_big",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Pemain Mini",
+            "description": "players_small",
+            "id": "players_small",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Ukuran Pemain Normal",
+            "description": "players_size_normal",
+            "id": "players_size_normal",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Wasit Raksasa",
+            "description": "referee_big",
+            "id": "referee_big",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Wasit Mini",
+            "description": "referee_small",
+            "id": "referee_small",
+            "exclusive": false
+        },
+        {
+            "category": "Visual Scale 3D",
+            "name": "Ukuran Wasit Normal",
+            "description": "referee_size_normal",
+            "id": "referee_size_normal",
+            "exclusive": false
+        },
+        {
+            "category": "Utility & Timer",
+            "name": "Random Chaos Effect",
+            "description": "random",
+            "id": "random",
+            "exclusive": false
+        },
+        {
+            "category": "Utility & Timer",
+            "name": "Reset Semua Efek",
+            "description": "reset_all",
+            "id": "reset_all",
+            "exclusive": false
+        }
+    ]
+}

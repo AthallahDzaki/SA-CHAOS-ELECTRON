@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { SendTheEffect } from "./random.js";
+import { sendSigned } from "./security.js";
 
 export class GoalHandler {
     constructor(effectDataBase, wsServer, GCE) {
@@ -211,7 +212,7 @@ export class GoalHandler {
         } else {
             this.wsServer.clients.forEach((clients) => {
                 let edata = SendTheEffect(payload, global.userSeed, global.rngInstance);
-                clients.send(JSON.stringify(edata));
+                sendSigned(clients, edata);
             });
         }
 

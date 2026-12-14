@@ -61,11 +61,22 @@
                                     this.enqueueGiftEffect({ ...effects[randomIndex], ...senderInfo, ...durationProp }, 1, true);
                                 }
                             }
+                        } else if (gift.run_effect === "immune" || String(gift.run_effect || "").toLowerCase() === "immune") {
+                            let duration = Number.isFinite(giftDuration) && giftDuration > 0
+                                ? giftDuration
+                                : Number(GeneralConfig?.General?.ImmuneDuration || 30000);
+                            this.activateImmune(duration, senderInfo);
                         } else {
                             let special = this.parseSpecialEffect(gift.run_effect);
                             let handledSpecial = false;
                             if (special) {
-                                if (special.isSpinwheel) {
+                                if (special.isImmune) {
+                                    let duration = Number.isFinite(giftDuration) && giftDuration > 0
+                                        ? giftDuration
+                                        : Number(GeneralConfig?.General?.ImmuneDuration || 30000);
+                                    this.activateImmune(duration, senderInfo);
+                                    handledSpecial = true;
+                                } else if (special.isSpinwheel) {
                                     for (let r = 0; r < totalExecutions; r++) {
                                         this.triggerSpinwheel({
                                             username: uniqueId,
@@ -81,10 +92,13 @@
                                 }
                             }
                             
-                            if (!handledSpecial) {
+                            if (!handledSpecial && gift.run_effect) {
                                 let effects = this.getEffectList();
                                 let findEffect = effects.find(
-                                    (x) => x.description == gift.run_effect || x.name == gift.run_effect || x.id == gift.run_effect
+                                    (x) =>
+                                        (x.description && x.description == gift.run_effect) ||
+                                        String(x.name || "") == String(gift.run_effect) ||
+                                        String(x.id || "") == String(gift.run_effect)
                                 );
                                 if (findEffect == undefined && gift.run_effect) {
                                     // Safe Fallback Payload Builder

@@ -13,6 +13,7 @@ const GIFTS_PATH = path.join(APP_DATA_ROOT, "gifts.json");
 const GIFT_IMG_PATH = path.join(APP_DATA_ROOT, "gift-img.json");
 const GOAL_PATH = path.join(APP_DATA_ROOT, "gce.json");
 const SAWERIA_PATH = path.join(APP_DATA_ROOT, "saweria.json");
+export const EXCLUDED_EFFECTS_PATH = path.join(APP_DATA_ROOT, "excluded-effects.json");
 
 const AES_SECRET = Buffer.from("7a3e9c4b2d5f8a1e6c4b9a3e2f5d8c1b9a4e3d2f1b8a5e7c6d4f9b2a1c3e5d7f", "hex");
 const AES_IV = Buffer.from("1b3a5c7d9e2f4a6c8b0e1d3f5a7c9e2b", "hex");
@@ -78,6 +79,10 @@ const defaultConfigJSON =
         "Seed": null,
         "Cooldown": 5000,
         "GTA_PATH": "",
+        "TrafficDensity": "vanilla",
+        "AudioVolume": 100,
+        "EnableEntryInfoPoolPatch": true,
+        "EntryInfoPoolSize": 2400,
         "MinimizeToTray": true,
         "VerboseLog": false,
         "LogToFile": false,
@@ -92,6 +97,30 @@ const defaultConfigJSON =
             "/ip6/2406:da1c:11f2:16a:ca72:9311:c32c:d9d/tcp/4001/p2p/12D3KooWBPstsnWFM4UpynN3GQqS6j3JznmyHAFznCFwXFAWXgEE",
             "/ip4/3.25.222.23/tcp/4001/p2p/12D3KooWBPstsnWFM4UpynN3GQqS6j3JznmyHAFznCFwXFAWXgEE"
         ]
+    },
+    "MediaShare": {
+        "enabled": true,
+        "volume": 85,
+        "muted": false,
+        "position": "top-right",
+        "scale": 1.0,
+        "width": 0,
+        "height": 0,
+        "marginX": 22,
+        "marginY": 22,
+        "opacity": 1.0,
+        "maxDurationSec": 0,
+        "maxQueueSize": 32,
+        "showHeader": true,
+        "showMessage": true,
+        "showProgress": true,
+        "groovyEnabled": true,
+        "groovySpinMode": 1,
+        "groovyIntensity": 1.0,
+        "antiNsfwEnabled": true,
+        "youtubeOnly": false,
+        "blockedKeywords": "",
+        "blockedUrls": ""
     },
     "Tiktok": {
         "TiktokEnable": true,
@@ -173,6 +202,10 @@ function ensureBootFiles() {
 
   if (!existsSync(SAWERIA_PATH)) {
     writeJson(SAWERIA_PATH, []);
+  }
+
+  if (!existsSync(EXCLUDED_EFFECTS_PATH)) {
+    writeJson(EXCLUDED_EFFECTS_PATH, []);
   }
 
   const effectsPath = path.join(APP_DATA_ROOT, "effects.json");

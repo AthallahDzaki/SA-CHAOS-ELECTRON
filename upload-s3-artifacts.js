@@ -13,7 +13,7 @@ function sign(key, msg) {
   return crypto.createHmac('sha256', key).update(msg).digest();
 }
 
-export async function uploadFileToS3(filePath, s3Key, contentType = 'application/octet-stream') {
+export async function uploadFileToS3(filePath, s3Key, contentType = 'application/octet-stream', acl = '') {
   if (!fs.existsSync(filePath)) {
     console.error(`[S3 Upload Error] File not found: ${filePath}`);
     return false;
@@ -25,8 +25,16 @@ export async function uploadFileToS3(filePath, s3Key, contentType = 'application
   const day = date.slice(0, 8);
 
   const uri = `/${S3_BUCKET}/${s3Key}`;
-  const sh = 'host;x-amz-content-sha256;x-amz-date;x-amz-meta-sha256';
-  const ch = `host:${S3_HOST}\nx-amz-content-sha256:${hash}\nx-amz-date:${date}\nx-amz-meta-sha256:${hash}\n`;
+  const headerEntries = [
+    ['host', S3_HOST],
+    ...(acl ? [['x-amz-acl', acl]] : []),
+    ['x-amz-content-sha256', hash],
+    ['x-amz-date', date],
+    ['x-amz-meta-sha256', hash],
+  ].sort((a, b) => a[0].localeCompare(b[0]));
+
+  const sh = headerEntries.map(([k]) => k).join(';');
+  const ch = headerEntries.map(([k, v]) => `${k}:${v}\n`).join('');
   const cr = `PUT\n${uri}\n\n${ch}\n${sh}\n${hash}`;
   const sc = `${day}/${S3_REGION}/s3/aws4_request`;
   const sts = `AWS4-HMAC-SHA256\n${date}\n${sc}\n` + crypto.createHash('sha256').update(cr).digest('hex');
@@ -44,6 +52,7 @@ export async function uploadFileToS3(filePath, s3Key, contentType = 'application
       method: 'PUT',
       headers: {
         'Authorization': `AWS4-HMAC-SHA256 Credential=${S3_KEY}/${sc}, SignedHeaders=${sh}, Signature=${sig}`,
+        ...(acl ? { 'x-amz-acl': acl } : {}),
         'x-amz-date': date,
         'x-amz-content-sha256': hash,
         'x-amz-meta-sha256': hash,

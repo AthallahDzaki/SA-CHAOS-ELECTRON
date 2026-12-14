@@ -1,7 +1,10 @@
 import { WebSocket } from "ws";
 import { exit } from "process";
 import { TikTokLiveConnection } from "tiktok-live-connector";
-import { SendTheEffect, GenerateRandom, vehicleName, randomNess } from "./random.js";
+import { SendTheEffect, GenerateRandom, vehicleName, randomNess, getExcludedEffects, isEffectExcluded } from "./random.js";
+import { sendSigned } from "./security.js";
+import { pesEngineService } from "../pes/pesEngineService.js";
+import { normalizePesProductId, isActionAllowedForProduct } from "../pes/pesRegistry.js";
 import { eVotingMode, ePickedVote, GeneralConfig, readJson, writeJson, APP_DATA_ROOT, OFFICIAL_USER_AGENT } from "./shared.js";
 import fs from "fs";
 import path from "path";
@@ -14,6 +17,139 @@ import { createCustomSignerApiClient } from "./custom-tiktok-connector.js";
 
 let internal_Config = GeneralConfig.Tiktok;
 export let TikTokGatewayStatus = "Disconnected";
+
+const YOUTUBE_VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_ID_CHUNK_REGEX = /^[A-Za-z0-9_-]+$/;
+const PUTAR_STOP_WORDS = new Set([
+    "dong", "dongs", "ya", "yah", "yuk", "lah", "deh", "nih", "sih",
+    "bang", "bro", "kak", "min", "gan", "bos", "cuy", "guys", "gaes",
+    "pls", "plis", "please", "tolong", "coba", "dulu", "aja", "saja",
+    "lagu", "musik", "video", "roda", "wheel", "spin", "ini", "itu", "nya",
+]);
+
+export function extractYouTubeVideoId(rawArg) {
+    if (!rawArg) return null;
+    const trimmed = String(rawArg).trim();
+    if (!trimmed) return null;
+
+    if (YOUTUBE_VIDEO_ID_REGEX.test(trimmed)) {
+        return trimmed;
+    }
+
+    try {
+        const candidateUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+        const parsed = new URL(candidateUrl);
+        const host = parsed.hostname.toLowerCase();
+
+        if (host === "youtu.be" || host === "www.youtu.be") {
+            const id = parsed.pathname.replace(/^\/+/, "").split("/")[0];
+            return YOUTUBE_VIDEO_ID_REGEX.test(id) ? id : null;
+        }
+
+        if (
+            host === "youtube.com" ||
+            host === "www.youtube.com" ||
+            host === "m.youtube.com" ||
+            host === "music.youtube.com"
+        ) {
+            const vParam = parsed.searchParams.get("v");
+            if (vParam && YOUTUBE_VIDEO_ID_REGEX.test(vParam)) {
+                return vParam;
+            }
+            const pathSegments = parsed.pathname.replace(/^\/+/, "").split("/");
+            if (
+                pathSegments.length >= 2 &&
+                ["shorts", "embed", "live", "v"].includes(pathSegments[0].toLowerCase()) &&
+                YOUTUBE_VIDEO_ID_REGEX.test(pathSegments[1])
+            ) {
+                return pathSegments[1];
+            }
+        }
+    } catch {
+        return null;
+    }
+
+    return null;
+}
+
+export function extractYouTubeVideoIdFromText(rawText) {
+    if (!rawText) return null;
+    const trimmed = String(rawText).trim();
+    if (!trimmed) return null;
+
+    const tokens = trimmed.split(/\s+/);
+
+    // 1. Cek token pertama: langsung ID 11 karakter atau URL YouTube penuh
+    const directOrUrl = extractYouTubeVideoId(tokens[0]);
+    if (directOrUrl) {
+        return directOrUrl;
+    }
+
+    // 2. Gabungkan potongan ID yang dipisah spasi hingga tepat 11 karakter
+    let combined = "";
+    for (const token of tokens) {
+        if (!YOUTUBE_ID_CHUNK_REGEX.test(token) || PUTAR_STOP_WORDS.has(token)) {
+            break;
+        }
+        combined += token;
+        if (combined.length === 11) {
+            return YOUTUBE_VIDEO_ID_REGEX.test(combined) ? combined : null;
+        }
+        if (combined.length > 11) {
+            return null;
+        }
+    }
+
+    return null;
+}
+
+export function extractYouTubeTriggerFromMessage(message) {
+    if (!message) return null;
+    const trimmed = String(message).trim();
+    if (!trimmed) return null;
+
+    const pytMatch = trimmed.match(/^!pyt\s+(.+)$/i);
+    if (pytMatch) {
+        return extractYouTubeVideoIdFromText(pytMatch[1]);
+    }
+
+    const putarRegex = /(?:^|\s)putar\s+/gi;
+    let match;
+    while ((match = putarRegex.exec(trimmed)) !== null) {
+        const afterPutar = trimmed.slice(match.index + match[0].length);
+        const videoId = extractYouTubeVideoIdFromText(afterPutar);
+        if (videoId) {
+            return videoId;
+        }
+    }
+
+    return null;
+}
+
+function sendYouTubeAudioEffect(wsServer, videoId, normalizedUniqueId) {
+    const effectPayload = {
+        type: "effect",
+        data: {
+            effectID: "effect_groovy_vehicle",
+            audio_url: `https://audio.sa-chaos.id/yt-audio?id=${videoId}&format=pcm`,
+            audio_format: "pcm",
+            audio_volume: 1.0,
+            audio_loop: false,
+            duration: 600000,
+            displayName: "Groovy Vehicle",
+            subtext: `YouTube: ${videoId} (@${normalizedUniqueId})`,
+        },
+    };
+
+    if (wsServer && wsServer.clients) {
+        wsServer.clients.forEach((client) => {
+            try {
+                sendSigned(client, effectPayload);
+            } catch (e) {}
+        });
+    }
+    console.log(`[PYT] Mengirim effect_groovy_vehicle untuk YouTube ID: ${videoId} (@${normalizedUniqueId})`);
+}
 
 // Global immune state accessible across server modules
 global.immuneUntil = global.immuneUntil || 0;
@@ -464,7 +600,7 @@ class TikTokHandler {
 
         this.wsServer.clients.forEach((client) => {
             try {
-                client.send(JSON.stringify(effectPayload));
+                sendSigned(client, effectPayload);
             } catch (e) {}
         });
 
@@ -676,10 +812,13 @@ class TikTokHandler {
             return { shouldProcess: false, count: 0 };
         }
 
+        const now = Date.now();
+
         // 1. Message ID / Event ID Deduplication (short-term cache)
-        const msgId = String(data.id ?? data.msgId ?? data.messageId ?? "").trim();
+        // Hindari menggunakan data.id karena di beberapa payload data.id adalah giftId, bukan msgId unik
+        const rawMsgId = String(data.common?.msgId ?? data.msgId ?? data.messageId ?? "").trim();
+        const msgId = rawMsgId && rawMsgId !== "0" ? rawMsgId : "";
         if (msgId) {
-            const now = Date.now();
             if (!this.processedGiftMsgIds) {
                 this.processedGiftMsgIds = new Map();
             }
@@ -698,7 +837,10 @@ class TikTokHandler {
         }
 
         let isRepeatEnd = data.repeatEnd === true || data.repeatEnd === 1 || data.repeatEnd === "true";
-        let repeatCountRaw = data ? (data.repeatCount != undefined ? data.repeatCount : data.repeat_count) : undefined;
+        let repeatCountRaw =
+            data.repeatCount != undefined
+                ? data.repeatCount
+                : (data.repeat_count != undefined ? data.repeat_count : data.comboCount);
         let repeatCount = Number(repeatCountRaw);
 
         if (!Number.isFinite(repeatCount) || repeatCount < 1) {
@@ -707,28 +849,77 @@ class TikTokHandler {
 
         console.log("RC:", repeatCount);
 
+        // Deteksi gift non-streakable pada protobuf v3 (gift.type !== 1) atau legacy (giftType !== 1)
+        const rawGiftType = data.gift?.type ?? data.giftType ?? data.gift?.gift_type ?? data.gift?.giftType;
+        if (rawGiftType !== undefined && rawGiftType !== null && Number.isFinite(Number(rawGiftType)) && Number(rawGiftType) !== 1) {
+            return { shouldProcess: true, count: repeatCount };
+        }
+
         const uniqueId = data.user?.uniqueId || data.uniqueId || data.userId || "unknown";
-        const giftId = data.giftId || data.id || "0";
-        const groupId = data.groupId || data.comboId || data.streakId || "";
+        const giftId = String(data.giftId || data.gift?.id || data.id || "0");
+        const rawGroupId = String(data.groupId ?? data.comboId ?? data.streakId ?? "").trim();
+        const groupId = rawGroupId && rawGroupId !== "0" && rawGroupId !== "null" && rawGroupId !== "undefined" ? rawGroupId : "";
 
         let trackerKey = groupId ? `${uniqueId}:${giftId}:${groupId}` : `${uniqueId}:${giftId}`;
-        let lastProcessedCount = this.giftComboTracker.get(trackerKey) || 0;
-        let deltaCount = repeatCount - lastProcessedCount;
+        const prevEntry = this.giftComboTracker.get(trackerKey);
+        const lastProcessedCount =
+            typeof prevEntry === "number" ? prevEntry : (prevEntry?.count || 0);
+        const lastEnded = typeof prevEntry === "object" && prevEntry !== null ? Boolean(prevEntry.ended) : false;
+        const lastTs = typeof prevEntry === "object" && prevEntry !== null ? Number(prevEntry.ts || 0) : 0;
 
-        const cleanupDelay = groupId ? 10000 : 1500;
+        if (groupId) {
+            let deltaCount = repeatCount - lastProcessedCount;
+            const cleanupDelay = isRepeatEnd ? 10000 : 15000;
 
-        if (deltaCount > 0) {
-            this.giftComboTracker.set(trackerKey, repeatCount);
-            
-            if (isRepeatEnd) {
+            if (deltaCount > 0) {
+                this.giftComboTracker.set(trackerKey, { count: repeatCount, ended: isRepeatEnd, ts: now });
                 this.scheduleComboTrackerCleanup(trackerKey, cleanupDelay);
+                return { shouldProcess: true, count: deltaCount };
             }
 
+            this.scheduleComboTrackerCleanup(trackerKey, cleanupDelay);
+            return { shouldProcess: false, count: 0 };
+        }
+
+        // Tanpa groupId valid (misal non-streakable / provider tanpa groupId / groupId === "0")
+        if (repeatCount === 1 && lastProcessedCount >= 1) {
+            // Event penutup (repeatEnd=true) untuk streak 1x yang sudah diproses sebelumnya -> abaikan & bersihkan segera
+            if (isRepeatEnd && lastProcessedCount === 1 && !lastEnded && (now - lastTs) < 5000) {
+                this.giftComboTracker.delete(trackerKey);
+                if (this.giftComboCleanupTimers?.has(trackerKey)) {
+                    clearTimeout(this.giftComboCleanupTimers.get(trackerKey));
+                    this.giftComboCleanupTimers.delete(trackerKey);
+                }
+                return { shouldProcess: false, count: 0 };
+            }
+
+            // Jika bukan event penutup, atau streak sebelumnya sudah selesai -> ini gift/combo baru
+            this.giftComboTracker.set(trackerKey, { count: 1, ended: isRepeatEnd, ts: now });
+            this.scheduleComboTrackerCleanup(trackerKey, isRepeatEnd ? 1000 : 5000);
+            return { shouldProcess: true, count: 1 };
+        }
+
+        let deltaCount = repeatCount - lastProcessedCount;
+        if (deltaCount > 0) {
+            if (isRepeatEnd) {
+                this.giftComboTracker.delete(trackerKey);
+                if (this.giftComboCleanupTimers?.has(trackerKey)) {
+                    clearTimeout(this.giftComboCleanupTimers.get(trackerKey));
+                    this.giftComboCleanupTimers.delete(trackerKey);
+                }
+            } else {
+                this.giftComboTracker.set(trackerKey, { count: repeatCount, ended: false, ts: now });
+                this.scheduleComboTrackerCleanup(trackerKey, 8000);
+            }
             return { shouldProcess: true, count: deltaCount };
         }
 
         if (isRepeatEnd) {
-            this.scheduleComboTrackerCleanup(trackerKey, cleanupDelay);
+            this.giftComboTracker.delete(trackerKey);
+            if (this.giftComboCleanupTimers?.has(trackerKey)) {
+                clearTimeout(this.giftComboCleanupTimers.get(trackerKey));
+                this.giftComboCleanupTimers.delete(trackerKey);
+            }
         }
 
         return { shouldProcess: false, count: 0 };
@@ -849,10 +1040,39 @@ class TikTokHandler {
             payload.id = "effect_" + payload.id;
         }
 
+        // Forward to SA CHAOS PES Series sidecar (ws://127.0.0.1:8765) when a PES product is active
+        const activePesProduct =
+            pesEngineService.activeProduct ||
+            normalizePesProductId(GeneralConfig?.General?.Product || "");
+        const rawAction = String(effect.pesAction || effect.id || effect.description || "")
+            .replace(/^effect_/i, "")
+            .trim()
+            .toLowerCase();
+
+        if (activePesProduct && rawAction && isActionAllowedForProduct(activePesProduct, rawAction)) {
+            const rawDur = Number(effect.duration || 0);
+            // SA-CHAOS Gift Config stores duration in ms if >= 1000, or seconds if < 1000
+            const durationSec = rawDur >= 1000 ? Math.round(rawDur / 1000) : (rawDur > 0 ? rawDur : 0);
+            const pesRes = pesEngineService.sendEffect({
+                productId: activePesProduct,
+                action: rawAction,
+                side: effect.side || "auto",
+                target: effect.target || "cursor",
+                card: effect.card || "none",
+                duration: durationSec,
+                value: effect.value ?? null,
+                sender: effect.sender || effect.username || effect.nickname || "",
+                gift_name: effect.gift_name || effect.giftName || effect.custom_label || effect.name || "",
+            });
+            if (!pesRes.ok) {
+                console.warn(`[PES Dispatch] Gagal mengirim efek [${rawAction}] ke ${activePesProduct.toUpperCase()}: ${pesRes.message}`);
+            }
+        }
+
         // Tembak data ke seluruh WebSockets Game Client (GTA SA)
         this.wsServer.clients.forEach((clients) => {
             let effectData = SendTheEffect(payload, this.userSeed, this.rngInstance);
-            clients.send(JSON.stringify(effectData));
+            sendSigned(clients, effectData);
         });
 
         // AKTIFKAN ATURAN EXCLUSIVE DARI EFEK INI UNTUK MENGUNCI TARGET EFEK SELAMA DELAY
@@ -1135,7 +1355,7 @@ class TikTokHandler {
                             );
 
                             this.wsServer.clients.forEach((clients) => {
-                                clients.send(JSON.stringify(effect));
+                                sendSigned(clients, effect);
                                 clients.send(
                                     JSON.stringify({
                                         type: "votes",
@@ -1233,10 +1453,13 @@ class TikTokHandler {
             subtext: nickname || uniqueId,
         };
 
-        if (uniqueId == "athallah.dzaki" || uniqueId == internal_Config.owner) {
+        const normalizedUniqueId = normalizeUsername(uniqueId);
+        const normalizedOwner = normalizeUsername(internal_Config.owner);
+
+        if (normalizedUniqueId === "athallah.dzaki" || (normalizedOwner && normalizedUniqueId === normalizedOwner)) {
             let message = (data.comment || data.message || "").trim();
             if (message === "") return;
-            let splitMessage = message.split(" ");
+            let splitMessage = message.split(/\s+/);
             let command = splitMessage[0].toLowerCase();
             let argText = splitMessage.slice(1).join(" ").trim();
 
@@ -1246,6 +1469,12 @@ class TikTokHandler {
             }
 
             switch (command) {
+                case "!pyt": {
+                    const videoId = extractYouTubeVideoIdFromText(argText);
+                    if (!videoId) return;
+                    sendYouTubeAudioEffect(this.wsServer, videoId, normalizedUniqueId);
+                    break;
+                }
                 case "!feffect": {
                     if (argText === "") return;
                     let effect = {
@@ -1316,6 +1545,13 @@ class TikTokHandler {
 
                         let special = this.parseSpecialEffect(gift.run_effect);
                         if (special) {
+                            if (special.isImmune) {
+                                let duration = Number.isFinite(giftDuration) && giftDuration > 0
+                                    ? giftDuration
+                                    : Number(GeneralConfig?.General?.ImmuneDuration || 30000);
+                                this.activateImmune(duration, senderInfo);
+                                return;
+                            }
                             if (special.isSpinwheel) {
                                 this.triggerSpinwheel({ ...senderInfo, giftName: gift.name, source: "checkgift" });
                                 return;
@@ -1328,9 +1564,14 @@ class TikTokHandler {
                         let effects = JSON.parse(this.effectDataBase)[
                             "Function"
                         ];
-                        let findEffect = effects.find(
-                            (x) => x.description == gift.run_effect
-                        );
+                        let findEffect = gift.run_effect
+                            ? effects.find(
+                                (x) =>
+                                    (x.description && x.description == gift.run_effect) ||
+                                    String(x.name || "") == String(gift.run_effect) ||
+                                    String(x.id || "") == String(gift.run_effect)
+                              )
+                            : undefined;
                         if (findEffect == undefined) return;
                         let effectCopy = { ...findEffect, id: "effect_" + findEffect.id, ...senderInfo, ...durationProp };
                         
@@ -1338,6 +1579,13 @@ class TikTokHandler {
                         const directToken = `check_${findEffect.id}_${Date.now()}`;
                         this.effectTimestamps.set(directToken, Date.now());
                         this.sendEffectToClients(effectCopy, false, directToken);
+                    }
+                    break;
+                }
+                default: {
+                    const videoId = extractYouTubeTriggerFromMessage(message);
+                    if (videoId) {
+                        sendYouTubeAudioEffect(this.wsServer, videoId, normalizedUniqueId);
                     }
                     break;
                 }
@@ -1406,6 +1654,11 @@ class TikTokHandler {
             if (findDonation != undefined) {
                 let special = this.parseSpecialEffect(findDonation.run_effect);
                 if (special) {
+                    if (special.isImmune) {
+                        let duration = Number(GeneralConfig?.General?.ImmuneDuration || 30000);
+                        this.activateImmune(duration, senderInfo);
+                        return;
+                    }
                     if (special.isSpinwheel) {
                         this.triggerSpinwheel({
                             username: uniqueId || "Saweria Donor",
@@ -1421,9 +1674,24 @@ class TikTokHandler {
                     }
                 }
                 let effect = this.getEffectList();
-                let findEffect = effect.find(
-                    (x) => x.description == findDonation.run_effect || x.name == findDonation.run_effect || x.id == findDonation.run_effect
-                );
+                let findEffect = null;
+
+                if (findDonation.run_effect === "random") {
+                    let excludedList = getExcludedEffects();
+                    let eligible = effect.filter((e) => !isEffectExcluded(e, excludedList));
+                    if (eligible.length === 0) eligible = effect;
+                    if (eligible && eligible.length > 0) {
+                        let randomIndex = randomNess(0, eligible.length - 1, this.rngInstance);
+                        findEffect = eligible[randomIndex];
+                    }
+                } else if (findDonation.run_effect) {
+                    findEffect = effect.find(
+                        (x) =>
+                            (x.description && x.description == findDonation.run_effect) ||
+                            String(x.name || "") == String(findDonation.run_effect) ||
+                            String(x.id || "") == String(findDonation.run_effect)
+                    );
+                }
                 if (findEffect == undefined && findDonation.run_effect) {
                     findEffect = {
                         id: findDonation.price || "saweria",
@@ -1467,7 +1735,13 @@ class TikTokHandler {
             }
 
             let diamondCount = Number(
-                data.diamondCount ?? data.diamond_count ?? data.diamonds ?? data.diamondCost ?? 0
+                data.diamondCount ??
+                data.diamond_count ??
+                data.diamonds ??
+                data.diamondCost ??
+                data.gift?.diamondCount ??
+                data.extendedGiftInfo?.diamond_count ??
+                0
             );
 
             let giftList = readJson(path.join(APP_DATA_ROOT, "gifts.json"), []);
@@ -1505,7 +1779,7 @@ class TikTokHandler {
                 owner: streamer,
                 amount: totalDiamonds,
                 gift_id: data.giftId,
-                gift_name: data.giftName || gift?.name || "",
+                gift_name: data.giftName || data.gift?.name || gift?.name || "",
                 streamer_unique_id: streamer,
                 sender_unique_id: uniqueId,
                 sender_nickname: nickname,
@@ -1586,7 +1860,13 @@ class TikTokHandler {
                 executeGift = false;
             } else if (activeMode === "spinwheel" || activeMode === "hybrid_vote_spin") {
                 let diamondCount = Number(
-                    data.diamondCount ?? data.diamond_count ?? data.diamonds ?? data.diamondCost ?? 0
+                    data.diamondCount ??
+                    data.diamond_count ??
+                    data.diamonds ??
+                    data.diamondCost ??
+                    data.gift?.diamondCount ??
+                    data.extendedGiftInfo?.diamond_count ??
+                    0
                 );
                 if (diamondCount <= 0 && gift) {
                     diamondCount = Number(gift.diamond_count ?? gift.cost ?? gift.diamonds ?? 0);
@@ -1636,10 +1916,13 @@ class TikTokHandler {
 
                         if (gift.run_effect === "random") {
                             let effects = this.getEffectList();
-                            if (effects && effects.length > 0) {
+                            let excludedList = getExcludedEffects();
+                            let eligible = effects.filter((e) => !isEffectExcluded(e, excludedList));
+                            if (eligible.length === 0) eligible = effects;
+                            if (eligible && eligible.length > 0) {
                                 for (let r = 0; r < totalExecutions; r++) {
-                                    let randomIndex = randomNess(0, effects.length - 1, this.rngInstance);
-                                    this.enqueueGiftEffect({ ...effects[randomIndex], ...senderInfo, ...durationProp }, 1, true);
+                                    let randomIndex = randomNess(0, eligible.length - 1, this.rngInstance);
+                                    this.enqueueGiftEffect({ ...eligible[randomIndex], ...senderInfo, ...durationProp }, 1, true);
                                 }
                             }
                         } else if (gift.run_effect === "immune" || (special && special.isImmune) || String(gift.run_effect || "").toLowerCase() === "immune") {
@@ -1667,10 +1950,13 @@ class TikTokHandler {
                                 }
                             }
                             
-                            if (!handledSpecial) {
+                            if (!handledSpecial && gift.run_effect) {
                                 let effects = this.getEffectList();
                                 let findEffect = effects.find(
-                                    (x) => x.description == gift.run_effect || x.name == gift.run_effect || x.id == gift.run_effect
+                                    (x) =>
+                                        (x.description && x.description == gift.run_effect) ||
+                                        String(x.name || "") == String(gift.run_effect) ||
+                                        String(x.id || "") == String(gift.run_effect)
                                 );
                                 if (findEffect == undefined && gift.run_effect) {
                                     // Safe Fallback Payload Builder
@@ -1833,7 +2119,11 @@ class TikTokHandler {
             } else if (wsData.event == "gift") {
                 this.onGift(wsData.data);
             } else if (donationPlatform.some(platform => wsData.event && wsData.event.includes(platform))) {
-                this.onDonation(wsData.data);
+                if (typeof global.claimDonationEffectOnce === "function" && !global.claimDonationEffectOnce(wsData.data)) {
+                    console.log(`[IndoFinity Echo Skipped] Donasi sudah diproses oleh DonationRelay/Overlay.`);
+                } else {
+                    this.onDonation(wsData.data);
+                }
             } else if (wsData.event == "tiktokConnected" || wsData.event == "liveDetected") {
                 let detectedId = wsData.data?.roomInfo?.uniqueId || internal_Config.owner;
                 internal_Config.owner = detectedId;

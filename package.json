@@ -1,6 +1,6 @@
 {
   "name": "sa-chaos-desktop",
-  "version": "1.0.79",
+  "version": "1.1.1",
   "description": "SA-CHAOS Desktop Application with Config Dashboard and Server",
   "type": "module",
   "main": "main/index.js",
@@ -9,6 +9,9 @@
     "dev": "electron .",
     "obfuscate": "rimraf obfuscated-main && javascript-obfuscator ./main --output ./obfuscated-main --compact true --control-flow-flattening true --control-flow-flattening-threshold 0.75 --dead-code-injection true --dead-code-injection-threshold 0.4 --identifier-names-generator hexadecimal --rename-globals true --string-array true --string-array-encoding rc4 --string-array-threshold 0.75 --transform-object-keys true --unicode-escape-sequence true --target node",
     "prebuild:win": "npm run obfuscate && node -e \"require('fs').copyFileSync('main/splash.html', 'obfuscated-main/splash.html'); require('fs').writeFileSync('obfuscated-main/build-time.txt', new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta', hour12: false }) + ' WIB')\"",
+    "build:pes-sidecars": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-pes-sidecars.ps1",
+    "upload:pes-sidecars": "node upload-pes-sidecars.js",
+    "publish:pes-sidecars": "npm run build:pes-sidecars && npm run upload:pes-sidecars",
     "build:win": "electron-builder --win",
     "prepack": "npm run prebuild:win",
     "pack": "electron-builder --dir"

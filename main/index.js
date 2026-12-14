@@ -1,7 +1,15 @@
-import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog } from 'electron';
 import { VelopackApp } from 'velopack';
 
 VelopackApp.build().run();
+
+process.on('uncaughtException', (error) => {
+  if (error && (error.code === 'EACCES' || error.code === 'EADDRINUSE') && error.syscall === 'listen') {
+    console.warn(`[Main] Warning: Could not bind to port ${error.port || ''} (${error.message}). Continuing on other ports.`);
+    return;
+  }
+  console.error('[Main] Uncaught Exception:', error);
+});
 
 import path from 'path';
 import fs from 'fs';
@@ -9,6 +17,7 @@ import { fileURLToPath } from 'url';
 import { StartServer } from './server/index.js';
 import { setupIpcHandlers } from './ipc-handlers.js';
 import { GeneralConfig } from './server/shared.js';
+import { pesEngineService } from './pes/pesEngineService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -117,6 +126,35 @@ function createTray() {
   });
 }
 
+async function checkBlockedPorts(win) {
+  if (process.platform !== 'win32') return;
+  setTimeout(async () => {
+    if (global.failedConnectorPorts && global.failedConnectorPorts.length > 0) {
+      const blocked = global.failedConnectorPorts.filter(p => p.code === 'EACCES');
+      if (blocked.length > 0 && win && !win.isDestroyed()) {
+        const portNames = blocked.map(b => `${b.mapping.name} (Port ${b.mapping.port})`).join(', ');
+        try {
+          const choice = await dialog.showMessageBox(win, {
+            type: 'warning',
+            title: 'Port Game Terhalang (Windows)',
+            message: `Koneksi game untuk ${portNames} sedang terhalang oleh sistem Windows (WinNAT).`,
+            detail: 'Apakah Anda ingin memperbaikinya secara otomatis sekarang?\n\nCatatan: Windows akan memunculkan konfirmasi izin Administrator (UAC). Klik "Yes" pada jendela tersebut untuk membuka kembali port.',
+            buttons: ['Perbaiki Otomatis', 'Nanti Saja'],
+            defaultId: 0,
+            cancelId: 1
+          });
+          if (choice.response === 0) {
+            const { repairWinNATAndRetry } = await import('./server/index.js');
+            await repairWinNATAndRetry();
+          }
+        } catch (e) {
+          console.warn('[Main] Error showing blocked port dialog:', e.message);
+        }
+      }
+    }
+  }, 2500);
+}
+
 const gotTheLock = app.requestSingleInstanceLock();
 
 if (!gotTheLock) {
@@ -148,19 +186,23 @@ if (!gotTheLock) {
     
     await splash.loadFile(path.join(__dirname, 'splash.html'));
 
-    // 2. Run auto-updater
-    const { runVelopackUpdater } = await import('./server/updater.js');
-    await new Promise((resolve) => {
-      // runVelopackUpdater(serverVersion, productCode, onProgress, onComplete)
-      runVelopackUpdater("1.0.3", "SA-CHAOS", 
-        (progress) => {
-          if (!splash.isDestroyed()) splash.webContents.send('updater-message', progress);
-        },
-        (applied) => {
-          resolve(); // Resolves if no update or if error (if updated, app will restart automatically)
-        }
-      );
-    });
+    // 2. Run auto-updater (skip when running from local win-unpacked build)
+    const { runVelopackUpdater, isRunningFromWinUnpacked } = await import('./server/updater.js');
+    if (!isRunningFromWinUnpacked()) {
+      await new Promise((resolve) => {
+        // runVelopackUpdater(serverVersion, productCode, onProgress, onComplete)
+        runVelopackUpdater(app.getVersion(), "SA-CHAOS", 
+          (progress) => {
+            if (!splash.isDestroyed()) splash.webContents.send('updater-message', progress);
+          },
+          (applied) => {
+            resolve(); // Resolves if no update or if error (if updated, app will restart automatically)
+          }
+        );
+      });
+    } else {
+      console.log('[Updater] Detected win-unpacked build — skipping startup auto-updater.');
+    }
 
     if (!splash.isDestroyed()) {
       splash.close();
@@ -177,6 +219,7 @@ if (!gotTheLock) {
       // Load the React app from the local express server only after server is fully started
       if (mainWindow) {
         mainWindow.loadURL(`http://localhost:${port}/index.html`);
+        checkBlockedPorts(mainWindow);
       }
     }).catch(console.error);
     
@@ -190,6 +233,9 @@ app.on('before-quit', () => {
   if (global.TikTokProviderManager && typeof global.TikTokProviderManager.dispose === 'function') {
     global.TikTokProviderManager.dispose();
   }
+  pesEngineService.dispose().catch((err) => {
+    console.warn('[Main] Error disposing PES engine service on quit:', err?.message || err);
+  });
 });
 
 app.on('window-all-closed', () => {

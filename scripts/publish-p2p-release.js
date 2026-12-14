@@ -148,6 +148,7 @@ async function run() {
       indexInput: signed.index,
       signatureInput: signed.signatureFileContent,
       expectedAppId: targetAsset.PackageId || 'SA-CHAOS',
+      expectedChannel: args.channel,
       authoritativeS3Release: targetAsset,
       authoritativeS3DeltaRelease: targetDeltaAsset || null,
       trustedKeys: { [args.keyId]: pubPem }

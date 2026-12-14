@@ -1,4 +1,5 @@
-import { GeneralConfig, readJsonText, APP_DATA_ROOT } from "./shared.js";
+import { GeneralConfig, readJson, readJsonText, APP_DATA_ROOT } from "./shared.js";
+import { isSADefinitiveEdition } from "./security.js";
 import { exclusiveManager } from "./exclusive.js";
 import fs from "fs";
 import path from "path";
@@ -422,13 +423,57 @@ export function GenerateSeed() {
     }
 }
 
+export function getExcludedEffects() {
+    try {
+        const filePath = path.join(APP_DATA_ROOT, "excluded-effects.json");
+        if (fs.existsSync(filePath)) {
+            const data = readJson(filePath, []);
+            if (Array.isArray(data)) return data;
+            if (data && Array.isArray(data.excludedEffects)) return data.excludedEffects;
+            if (data && Array.isArray(data.effects)) return data.effects;
+        }
+    } catch (e) {
+        console.error("[Random] Error reading excluded effects:", e);
+    }
+    return [];
+}
+
+export function isEffectExcluded(effect, excludedList) {
+    if (!effect || !Array.isArray(excludedList) || excludedList.length === 0) {
+        return false;
+    }
+
+    const rawId = String(effect.id ?? "").trim().toLowerCase();
+    const cleanId = rawId.startsWith("effect_") ? rawId.slice("effect_".length) : rawId;
+    const name = String(effect.name || "").trim().toLowerCase();
+    const desc = String(effect.description || "").trim().toLowerCase();
+
+    for (const item of excludedList) {
+        if (!item) continue;
+        const target = String(typeof item === "object" ? (item.id || item.name || "") : item).trim().toLowerCase();
+        const targetClean = target.startsWith("effect_") ? target.slice("effect_".length) : target;
+        if (
+            target === rawId ||
+            targetClean === cleanId ||
+            target === name ||
+            targetClean === name ||
+            target === desc ||
+            targetClean === desc
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export function GenerateRandom(
     effectDataBase,
     rngInstance,
     forceEffect = false,
     effectName = "",
     forceCategory = false,
-    categoryName = ""
+    categoryName = "",
+    customExcludedList = null
 ) {
     if (forceEffect && effectName == "")
         throw new Error("No Effect Provided");
@@ -454,8 +499,14 @@ export function GenerateRandom(
     if (forceCategory && categoryName == "")
         throw new Error("No Category Provided");
 
+    const excludedList = customExcludedList !== null ? customExcludedList : getExcludedEffects();
+
     let effectList = masterList.filter((effect) => {
         if (forceCategory && effect.category !== categoryName) {
+            return false;
+        }
+        // Cegah efek yang masuk daftar pengecualian (Random Exclusion)
+        if (isEffectExcluded(effect, excludedList)) {
             return false;
         }
         // Cegah pemilihan efek yang sedang terkena exclusive lock
@@ -464,6 +515,15 @@ export function GenerateRandom(
         }
         return true;
     });
+
+    // Jika seluruh kandidat terfilter oleh exclusion, coba tanpa exclusion agar flow game tetap berjalan
+    if (effectList.length === 0) {
+        effectList = masterList.filter((effect) => {
+            if (forceCategory && effect.category !== categoryName) return false;
+            if (exclusiveManager && exclusiveManager.isLocked(effect, masterList).isLocked) return false;
+            return true;
+        });
+    }
 
     // Jika seluruh kandidat terkunci, fallback ke kategori tanpa filter exclusive agar alur game tetap berjalan
     if (effectList.length === 0) {
@@ -778,6 +838,62 @@ export function SendTheEffect(effectInput, userSeed, rngInstance) {
         }
         data.data.subtext = data.data.subtext || "";
         data.data.message = effect.message || data.data.subtext || data.data.displayName || "";
+
+        // Passthrough extended audio metadata (without stripping) if provided on effect or effect.effectData
+        const audioMetaKeys = [
+            "audio_url",
+            "stream_url",
+            "audio_file",
+            "audio_name",
+            "audio",
+            "audio_format",
+            "audio_volume",
+            "audio_loop",
+        ];
+        const sourceAudioObj =
+            effect.effectData && typeof effect.effectData === "object" ? effect.effectData : {};
+        for (const key of audioMetaKeys) {
+            if (data.data[key] === undefined) {
+                if (effect[key] !== undefined) {
+                    data.data[key] = effect[key];
+                } else if (sourceAudioObj[key] !== undefined) {
+                    data.data[key] = sourceAudioObj[key];
+                }
+            }
+        }
+
+        // Server-Side Dynamic Parameters (hanya aktif ketika Produknya GTA SA Definitive Edition)
+        if (isSADefinitiveEdition()) {
+            const effId = String(data.data.effectID || "");
+            if (effId === "effect_tornado" || effId === "tornado") {
+                data.data.params = {
+                    suctionRadius: 55.0,
+                    coreRadius: 4.5,
+                    maxLiftHeight: 32.0,
+                    moveSpeed: 0.28,
+                    baseRadius: 3.0,
+                    topRadius: 16.0,
+                    funnelHeight: 35.0,
+                    weather: 19
+                };
+            } else if (effId === "effect_rain_of_cars" || effId === "rain_of_cars") {
+                data.data.params = {
+                    dropIntervalMs: 750,
+                    minRadius: 4.0,
+                    maxRadius: 24.0,
+                    dropHeight: 35.0,
+                    maxTracked: 10,
+                    downwardForce: -22.0,
+                    explosionChance: 0.25,
+                    vehicleModels: [
+                        411, 415, 429, 451, 506, 541, 402, 475, 603,
+                        407, 416, 427, 428, 431, 408, 524, 455, 578, 525, 403,
+                        420, 438, 426, 421, 580, 566, 536, 567, 412,
+                        457, 485, 572, 530, 471, 571, 504, 568, 539
+                    ]
+                };
+            }
+        }
     }
 
     console.log("Sending Effect", data);
