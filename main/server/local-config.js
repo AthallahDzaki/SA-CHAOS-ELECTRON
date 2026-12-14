@@ -1108,15 +1108,13 @@ export class LocalConfigHandler {
           let config = this.readJSON(this.configPath, this.readJSON(this.configExamplePath, {}));
           this.ensureConfigShape(config);
 
-          // Re-evaluate product code after migration
+          // Re-evaluate product code dynamically from synced API catalog
           let gtaPath = config.General?.GTA_PATH || "";
           if (gtaPath) {
-            if (existsSync(path.join(gtaPath, "SanAndreas.exe"))) {
-              config.General.Product = "SA-CHAOS-DE";
-              this.productCode = "SA-CHAOS-DE";
-            } else if (existsSync(path.join(gtaPath, "gta_sa.exe"))) {
-              config.General.Product = "SA-CHAOS-CLASSIC";
-              this.productCode = "SA-CHAOS-CLASSIC";
+            const detected = detectProductFromGamePath(gtaPath);
+            if (detected.product && detected.product !== PRODUCT_KEYS.UNKNOWN) {
+              config.General.Product = detected.product;
+              this.productCode = detected.product;
             }
             this.writeJSON(this.configPath, config);
           }
