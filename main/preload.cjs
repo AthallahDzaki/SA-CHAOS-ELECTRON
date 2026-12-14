@@ -40,7 +40,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
       'pes:launch-game',
       'pes:set-sidecar-dir',
       'pes:select-sidecar-dir',
-      'pes:select-game-exe'
+      'pes:select-game-exe',
+      'auth:save-refresh-token',
+      'auth:get-refresh-token',
+      'auth:clear-refresh-token'
     ];
     if (validChannels.includes(channel)) {
       return ipcRenderer.invoke(channel, data);
@@ -54,6 +57,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   switchTikTokProvider: (provider) => ipcRenderer.invoke('tiktok:switch-provider', provider),
   logoutTikTok: () => ipcRenderer.invoke('tiktok:logout'),
   onTikTokProviderStatusChanged: (callback) => ipcRenderer.on('tiktok:provider-status-changed', (_event, value) => callback(value)),
+  onLiveConnectBlocked: (callback) => ipcRenderer.on('tiktok:live-connect-blocked', (_event, value) => callback(value)),
+  auth: {
+    saveRefreshToken: (token) => ipcRenderer.invoke('auth:save-refresh-token', { token }),
+    getRefreshToken: () => ipcRenderer.invoke('auth:get-refresh-token'),
+    clearRefreshToken: () => ipcRenderer.invoke('auth:clear-refresh-token'),
+  },
   getP2PStatus: () => ipcRenderer.invoke('p2p:get-status'),
   setP2PConfig: (config) => ipcRenderer.invoke('p2p:set-config', config),
   cancelP2PDownload: () => ipcRenderer.invoke('p2p:cancel-download'),

@@ -1,4 +1,5 @@
-import { dialog, app } from 'electron';
+import { dialog, app, safeStorage } from 'electron';
+import fs from 'fs';
 import path from 'path';
 import { launchIndofinityApp } from './server/indofinity.js';
 import { captureTikTokCookies } from './server/tiktok-cookie.js';
@@ -392,6 +393,59 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
       return pesEngineService.setGamePath(productId, exePath);
     }
     return { ok: false, canceled: true };
+  });
+
+  // ================= SA-CHAOS AUTH SAFESTORAGE IPC =================
+  const authSessionFile = path.join(APP_DATA_ROOT, 'auth-refresh.safe');
+
+  ipcMain.handle('auth:save-refresh-token', async (_event, payload) => {
+    try {
+      const token = typeof payload === 'string' ? payload : payload?.token;
+      if (!token) {
+        if (fs.existsSync(authSessionFile)) fs.unlinkSync(authSessionFile);
+        return { ok: true, cleared: true };
+      }
+      if (!fs.existsSync(APP_DATA_ROOT)) {
+        fs.mkdirSync(APP_DATA_ROOT, { recursive: true });
+      }
+      if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+        const encrypted = safeStorage.encryptString(String(token));
+        fs.writeFileSync(authSessionFile, encrypted);
+        return { ok: true, encrypted: true };
+      }
+      fs.writeFileSync(authSessionFile, Buffer.from(String(token), 'utf8'));
+      return { ok: true, encrypted: false };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
+
+  ipcMain.handle('auth:get-refresh-token', async () => {
+    try {
+      if (!fs.existsSync(authSessionFile)) {
+        return { ok: true, token: null };
+      }
+      const raw = fs.readFileSync(authSessionFile);
+      if (!raw || raw.length === 0) return { ok: true, token: null };
+      if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+        const decrypted = safeStorage.decryptString(raw);
+        return { ok: true, token: decrypted };
+      }
+      return { ok: true, token: raw.toString('utf8') };
+    } catch {
+      return { ok: false, token: null };
+    }
+  });
+
+  ipcMain.handle('auth:clear-refresh-token', async () => {
+    try {
+      if (fs.existsSync(authSessionFile)) {
+        fs.unlinkSync(authSessionFile);
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
   });
 }
 

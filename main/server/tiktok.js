@@ -14,6 +14,7 @@ import { exclusiveManager } from "./exclusive.js";
 import { initializeGlobalTikTokProviderManager } from "./tiktok-provider-manager.js";
 import { TIKTOK_PROVIDERS } from "./tiktok-constants.js";
 import { createCustomSignerApiClient } from "./custom-tiktok-connector.js";
+import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
 
 let internal_Config = GeneralConfig.Tiktok;
 export let TikTokGatewayStatus = "Disconnected";
@@ -2364,8 +2365,50 @@ class TikTokHandler {
         }
 
         // IndoFinity connects via local desktop WebSocket (port 62024 or 21213)
+        // Enforce server-signed EdDSA connect-ticket before initiating IndoFinity socket
         if (internal_Config.TiktokUseIndofinity || internal_Config.TikfinityEnable) {
-            this.connectTikfinity();
+            const auth = global.saChaosAuthSession || {};
+            const target = internal_Config.TiktokUsername || auth.tiktok_username || this.tokenOwner || "";
+            requestAndVerifyConnectTicket({
+                target,
+                connector: "indofinity",
+                accessToken: auth.accessToken || null,
+                boundTikTok: auth.tiktok_username || "",
+                apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+            })
+                .then((gate) => {
+                    if (!gate.allowed) {
+                        TikTokGatewayStatus = "Disconnected";
+                        this.ownerMismatched = gate.code === "TIKTOK_MISMATCH";
+                        this.mismatchReason = gate.message;
+                        if (global.saChaosAuthSession) {
+                            global.saChaosAuthSession.lastConnectBlockError = {
+                                code: gate.code,
+                                message: gate.message,
+                                target,
+                                connector: "indofinity",
+                                at: new Date().toISOString(),
+                            };
+                        }
+                        if (global.mainWindowInstance && !global.mainWindowInstance.isDestroyed()) {
+                            try {
+                                global.mainWindowInstance.webContents.send("tiktok:live-connect-blocked", {
+                                    code: gate.code,
+                                    message: gate.message,
+                                    target,
+                                    connector: "indofinity",
+                                });
+                            } catch {}
+                        }
+                        console.warn(`[TikTokHandler] Koneksi IndoFinity ditolak (${gate.code}): ${gate.message}`);
+                        return;
+                    }
+                    this.connectTikfinity();
+                })
+                .catch((err) => {
+                    TikTokGatewayStatus = "Disconnected";
+                    console.warn("[TikTokHandler] Gagal memverifikasi tiket koneksi:", err?.message || err);
+                });
         }
     }
 }

@@ -24,6 +24,7 @@ import { globalTikTokAuthManager } from "./tiktok-auth-session.js";
 import { TikTokLiveMonitor } from "./tiktok-live-monitor.js";
 import { CustomTikTokConnector } from "./custom-tiktok-connector.js";
 import { GeneralConfig, writeJson, APP_DATA_ROOT } from "./shared.js";
+import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
 import path from "path";
 
 /**
@@ -79,6 +80,44 @@ export class TikTokProviderManager {
     this._initialized = false;
     this._isSwitching = false;
     this._disposed = false;
+    this.lastConnectBlockError = null;
+  }
+
+  async enforceConnectTicket(targetUsername, connector = "custom_beta") {
+    const auth = global.saChaosAuthSession || {};
+    const result = await requestAndVerifyConnectTicket({
+      target: targetUsername,
+      connector,
+      accessToken: auth.accessToken || null,
+      boundTikTok: auth.tiktok_username || "",
+      apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+    });
+
+    if (!result.allowed) {
+      this.lastConnectBlockError = {
+        code: result.code,
+        message: result.message,
+        target: targetUsername,
+        connector,
+        at: new Date().toISOString(),
+      };
+      if (global.saChaosAuthSession) {
+        global.saChaosAuthSession.lastConnectBlockError = this.lastConnectBlockError;
+      }
+      if (global.mainWindowInstance && !global.mainWindowInstance.isDestroyed()) {
+        try {
+          global.mainWindowInstance.webContents.send("tiktok:live-connect-blocked", this.lastConnectBlockError);
+        } catch {}
+      }
+      this._emitStatusUpdate();
+      return result;
+    }
+
+    this.lastConnectBlockError = null;
+    if (global.saChaosAuthSession) {
+      global.saChaosAuthSession.lastConnectBlockError = null;
+    }
+    return result;
   }
 
   setHandler(handler) {
@@ -153,7 +192,8 @@ export class TikTokProviderManager {
         connectionStatus: isConnected ? CONNECTION_STATUS.CONNECTED : CONNECTION_STATUS.DISCONNECTED,
         indofinityOnline: isConnected,
         isAuthenticated: true,
-        error: null,
+        connectBlockError: this.lastConnectBlockError,
+        error: this.lastConnectBlockError?.message || null,
       };
     }
 
@@ -179,7 +219,8 @@ export class TikTokProviderManager {
       connectionStatus: this.customConnector.connectionStatus,
       roomId: this.customConnector.roomId || this.liveMonitor.currentRoomId,
       isAuthenticated: this.authSessionManager.isAuthenticated(),
-      error: this.customConnector.lastError?.message || this.liveMonitor.lastError?.message || null,
+      connectBlockError: this.lastConnectBlockError,
+      error: this.lastConnectBlockError?.message || this.customConnector.lastError?.message || this.liveMonitor.lastError?.message || null,
     };
   }
 
@@ -299,6 +340,12 @@ export class TikTokProviderManager {
     const licenseOwner = this.getLicenseOwner();
 
     if (provider === TIKTOK_PROVIDERS.INDOFINITY) {
+      const target = licenseOwner || GeneralConfig?.Tiktok?.TiktokUsername || "";
+      const gate = await this.enforceConnectTicket(target, "indofinity");
+      if (!gate.allowed) {
+        console.warn(`[TikTokProviderManager] Koneksi IndoFinity ditolak (${gate.code}): ${gate.message}`);
+        return;
+      }
       // Revert to stable IndoFinity mode directly without recursive reloadConfigFromGeneral
       if (this.handler && typeof this.handler.SetupTiktok === "function") {
         this.handler.SetupTiktok();
@@ -337,6 +384,13 @@ export class TikTokProviderManager {
       return;
     }
 
+    // Enforce server-signed EdDSA connect-ticket before connecting to TikTok LIVE
+    const gate = await this.enforceConnectTicket(licenseOwner, "custom_beta");
+    if (!gate.allowed) {
+      console.warn(`[TikTokProviderManager] Koneksi TikTok LIVE ditolak (${gate.code}): ${gate.message}`);
+      return;
+    }
+
     // Preflight room status check
     const statusResult = await this.liveMonitor.checkLiveStatus(licenseOwner);
     if (statusResult.isLive && statusResult.status === ROOM_STATUS.LIVE) {
@@ -360,6 +414,11 @@ export class TikTokProviderManager {
 
   async _handleStreamerBecameLive(roomId, username) {
     if (this.activeProvider !== TIKTOK_PROVIDERS.CUSTOM_BETA) return;
+    const gate = await this.enforceConnectTicket(username, "custom_beta");
+    if (!gate.allowed) {
+      console.warn(`[TikTokProviderManager] Koneksi ke LIVE @${username} ditolak (${gate.code}): ${gate.message}`);
+      return;
+    }
     console.info(`[TikTokProviderManager] Menghubungkan ke LIVE @${username} (Room ID: ${roomId})...`);
     try {
       await this.customConnector.connect();

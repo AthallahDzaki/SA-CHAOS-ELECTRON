@@ -19,6 +19,11 @@ import { extractSociaBuzzChannelId } from "./sociabuzz-mediashare-client.js";
 import { extractTrakteerOverlayToken } from "./trakteer-mediashare-client.js";
 import { extractTakoOverlayKey } from "./tako-overlay-client.js";
 import { sendSigned } from "./security.js";
+import {
+  requestAndVerifyConnectTicket,
+  normalizeTikTokTarget,
+  verifyConnectTicket,
+} from "./connect-ticket-verifier.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -707,6 +712,15 @@ export class LocalConfigHandler {
     this.voteConfigPath = path.resolve(this.rootPath, "vote-config.json");
     this.excludedEffectsPath = path.resolve(this.rootPath, "excluded-effects.json");
     this.productsCachePath = path.resolve(this.rootPath, "products.cache.json");
+    this.authSession = {
+      user: null,
+      tiktok_username: null,
+      accessToken: null,
+      apiBaseUrl: process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+      syncedAt: null,
+      lastConnectBlockError: null,
+    };
+    global.saChaosAuthSession = this.authSession;
     this.loadProductCatalogCache();
 
     this.syncTimer = null;
@@ -1205,6 +1219,87 @@ export class LocalConfigHandler {
       } catch (err) {
         return res.status(400).json({ status: "error", message: err.message });
       }
+    });
+
+    // ================= SA-CHAOS AUTH & CONNECT-TICKET ENFORCEMENT =================
+    router.post("/auth/sync", (req, res) => {
+      const user = req.body?.user || null;
+      const tiktokUsername = normalizeTikTokTarget(req.body?.tiktok_username || user?.tiktok_username || "");
+      const accessToken = req.body?.accessToken || null;
+      const apiBaseUrl = req.body?.apiBaseUrl || this.authSession.apiBaseUrl;
+
+      this.authSession = {
+        user: user
+          ? {
+              id: user.id,
+              username: user.username,
+              role: user.role,
+              status: user.status,
+              tiktok_username: tiktokUsername || null,
+              tiktok_bound_at: user.tiktok_bound_at || null,
+              tiktok_bind_locked: Boolean(user.tiktok_bind_locked),
+            }
+          : null,
+        tiktok_username: tiktokUsername || null,
+        accessToken,
+        apiBaseUrl,
+        syncedAt: new Date().toISOString(),
+        lastConnectBlockError: null,
+      };
+      global.saChaosAuthSession = this.authSession;
+
+      if (tiktokUsername) {
+        global.tokenOwner = tiktokUsername;
+        if (global.TikTokProviderManager && typeof global.TikTokProviderManager.updateLicenseOwner === "function") {
+          global.TikTokProviderManager.updateLicenseOwner(tiktokUsername);
+        }
+      } else if (!user) {
+        global.tokenOwner = "";
+      }
+
+      return res.json({
+        status: "success",
+        authenticated: Boolean(user),
+        tiktok_username: this.authSession.tiktok_username,
+        syncedAt: this.authSession.syncedAt,
+      });
+    });
+
+    router.get("/auth/status", (_req, res) => {
+      return res.json({
+        status: "success",
+        authenticated: Boolean(this.authSession?.user),
+        username: this.authSession?.user?.username || null,
+        tiktok_username: this.authSession?.tiktok_username || null,
+        tiktok_bind_locked: Boolean(this.authSession?.user?.tiktok_bind_locked),
+        syncedAt: this.authSession?.syncedAt || null,
+        lastConnectBlockError: this.authSession?.lastConnectBlockError || null,
+      });
+    });
+
+    router.post("/live/verify-connect", async (req, res) => {
+      const target = normalizeTikTokTarget(req.body?.target || req.body?.username || "");
+      const connector = req.body?.connector || "indofinity";
+      const result = await this.verifyLiveConnect({
+        target,
+        connector,
+        ticket: req.body?.ticket || null,
+      });
+      if (!result.allowed) {
+        return res.status(result.code === "SERVER_UNREACHABLE" ? 503 : 403).json({
+          status: "blocked",
+          allowed: false,
+          code: result.code,
+          message: result.message,
+          boundTikTok: this.authSession?.tiktok_username || null,
+        });
+      }
+      return res.json({
+        status: "success",
+        allowed: true,
+        target: result.target,
+        expiresAt: result.expiresAt || null,
+      });
     });
 
     // ================= SA CHAOS PES SERIES REST ROUTES =================
@@ -3224,13 +3319,41 @@ export class LocalConfigHandler {
       }
     });
 
-    router.post("/handle-tiktok-config", (req, res) => {
+    router.post("/handle-tiktok-config", async (req, res) => {
       let config = this.getConfig();
       if (!config.Tiktok) {
         config.Tiktok = {};
       }
 
       let tiktok = config.Tiktok;
+
+      // Authoritative 1-to-1 binding check when an authenticated session is synced
+      const requestedUsername =
+        req.body["username"] !== undefined ? normalizeTikTokTarget(req.body["username"]) : normalizeTikTokTarget(tiktok.TiktokUsername);
+      const wantsLiveEnable =
+        req.body["enable-tiktok"] === "true" ||
+        req.body["enable-indofinity"] === "true";
+
+      if (this.authSession?.user) {
+        const bound = normalizeTikTokTarget(this.authSession.tiktok_username);
+        if (wantsLiveEnable && !bound) {
+          const blockErr = {
+            code: "TIKTOK_NOT_BOUND",
+            message: "Akun TikTok belum di-bind. Lakukan Bind TikTok account terlebih dahulu sebelum mengaktifkan koneksi LIVE.",
+          };
+          this.authSession.lastConnectBlockError = blockErr;
+          return res.status(403).json({ status: "error", ...blockErr });
+        }
+        if (bound && requestedUsername && requestedUsername !== bound) {
+          const blockErr = {
+            code: "TIKTOK_MISMATCH",
+            message: `Username target (@${requestedUsername}) tidak cocok dengan akun TikTok yang terikat (@${bound}).`,
+            boundTikTok: bound,
+          };
+          this.authSession.lastConnectBlockError = blockErr;
+          return res.status(403).json({ status: "error", ...blockErr });
+        }
+      }
 
       if (req.body["enable-tiktok"] != undefined) {
         tiktok.TiktokEnable = req.body["enable-tiktok"] === "true";
@@ -4843,6 +4966,51 @@ export class LocalConfigHandler {
       etag: dynamicCatalogMeta.etag,
     });
     return hydrated;
+  }
+
+  async verifyLiveConnect({ target, connector = "indofinity", ticket = null, publicKeyPem, fetchImpl, nowSec } = {}) {
+    const normTarget = normalizeTikTokTarget(target || this.authSession?.tiktok_username || "");
+
+    // If a pre-fetched ticket was provided, verify it directly against the bundled public key
+    if (ticket) {
+      const check = verifyConnectTicket(ticket, publicKeyPem, { expectedTarget: normTarget, nowSec });
+      if (!check.valid) {
+        const block = { code: check.code, message: check.message, target: normTarget };
+        this.authSession.lastConnectBlockError = block;
+        return { allowed: false, ...block };
+      }
+      this.authSession.lastConnectBlockError = null;
+      return { allowed: true, code: "OK", target: check.target, claims: check.claims };
+    }
+
+    const res = await requestAndVerifyConnectTicket({
+      target: normTarget,
+      connector,
+      accessToken: this.authSession?.accessToken || null,
+      boundTikTok: this.authSession?.tiktok_username || "",
+      apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+      publicKeyPem,
+      fetchImpl,
+      nowSec,
+    });
+
+    if (!res.allowed) {
+      this.authSession.lastConnectBlockError = {
+        code: res.code,
+        message: res.message,
+        target: normTarget,
+        at: new Date().toISOString(),
+      };
+      if (global.mainWindowInstance && !global.mainWindowInstance.isDestroyed()) {
+        try {
+          global.mainWindowInstance.webContents.send("tiktok:live-connect-blocked", this.authSession.lastConnectBlockError);
+        } catch {}
+      }
+    } else {
+      this.authSession.lastConnectBlockError = null;
+    }
+
+    return res;
   }
 
   async switchProduct(newProductRaw, { force = false, metadata = null } = {}) {
