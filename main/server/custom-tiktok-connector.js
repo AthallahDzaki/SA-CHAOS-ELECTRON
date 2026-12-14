@@ -253,6 +253,7 @@ export class CustomTikTokConnector {
     this.connectionStatus = CONNECTION_STATUS.DISCONNECTED;
     this.activeConnection = null;
     this.roomId = null;
+    this.lastError = null;
     this.reconnectAttempts = 0;
     this.maxReconnectAttempts = options.maxReconnectAttempts || 5;
 
@@ -411,6 +412,7 @@ export class CustomTikTokConnector {
       }
 
       this.roomId = state?.roomId ? String(state.roomId) : null;
+      this.lastError = null;
       this.reconnectAttempts = 0;
       this._isConnecting = false;
       this._setStatus(CONNECTION_STATUS.CONNECTED, {
@@ -505,13 +507,21 @@ export class CustomTikTokConnector {
       }, delayMs);
     } else {
       console.warn(`[CustomTikTokConnector] Batas percobaan reconnect tercapai.`);
-      this._setStatus(CONNECTION_STATUS.DISCONNECTED);
+      this.lastError = new TikTokConnectorError(
+        ERROR_CODES.TIKTOK_RECONNECT_FAILED,
+        "Batas percobaan reconnect SA-CHAOS Signer tercapai."
+      );
+      this._setStatus(CONNECTION_STATUS.DISCONNECTED, {
+        reconnectExhausted: true,
+        error: this.lastError.message,
+      });
     }
   }
 
   _handleConnectionFailure(err, generation) {
     if (generation !== this._generationId || this._disposed) return;
     this._teardownActiveConnection();
+    this.lastError = err instanceof Error ? err : new Error(String(err));
 
     // Check if error is signing unauthorized (401)
     if (err.message && (err.message.includes("401") || err.message.includes("Unauthorized"))) {
@@ -523,6 +533,7 @@ export class CustomTikTokConnector {
 
     this._setStatus(CONNECTION_STATUS.ERROR, {
       error: err?.message || String(err),
+      errorCode: err?.code || null,
     });
   }
 

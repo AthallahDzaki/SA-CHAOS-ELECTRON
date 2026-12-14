@@ -7,7 +7,9 @@ export const TIKTOK_PROVIDERS = Object.freeze({
   CUSTOM_BETA: "custom_beta",
 });
 
-export const DEFAULT_PROVIDER = TIKTOK_PROVIDERS.INDOFINITY;
+export const DEFAULT_PROVIDER = TIKTOK_PROVIDERS.CUSTOM_BETA;
+export const FALLBACK_PROVIDER = TIKTOK_PROVIDERS.INDOFINITY;
+export const AUTO_FALLBACK_ENABLED_DEFAULT = true;
 
 export const SIGNING_SERVERS = Object.freeze({
   los_santos: {

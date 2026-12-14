@@ -11,6 +11,7 @@ const testStoragePath = path.join(__dirname, "test-auth-session.json");
 import {
   TIKTOK_PROVIDERS,
   DEFAULT_PROVIDER,
+  FALLBACK_PROVIDER,
   ROOM_STATUS,
   CONNECTION_STATUS,
   ERROR_CODES,
@@ -45,26 +46,33 @@ function createMockJwt(payload) {
   return `${header}.${body}.${signature}`;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Test Suite A: IndoFinity Regression & Default Provider Invariant
-// ─────────────────────────────────────────────────────────────────────────────
-test("A. IndoFinity Regression: default provider is indofinity and backward compatible", async (t) => {
-  if (GeneralConfig?.Tiktok) GeneralConfig.Tiktok.Provider = "indofinity";
-  if (GeneralConfig?.General) GeneralConfig.General.TiktokProvider = "indofinity";
+const allowAllTickets = async ({ target }) => ({ allowed: true, code: "OK", target });
 
-  assert.equal(DEFAULT_PROVIDER, "indofinity", "Default provider must be indofinity");
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite A: Default SA-CHAOS Signer & IndoFinity Fallback Invariant
+// ─────────────────────────────────────────────────────────────────────────────
+test("A. Default Provider Invariant: SA-CHAOS Signer is default and IndoFinity is fallback", async (t) => {
+  if (GeneralConfig?.Tiktok) delete GeneralConfig.Tiktok.Provider;
+  if (GeneralConfig?.General) delete GeneralConfig.General.TiktokProvider;
 
-  const manager = new TikTokProviderManager();
+  assert.equal(DEFAULT_PROVIDER, "custom_beta", "Default provider must be custom_beta (SA-CHAOS Signer)");
+  assert.equal(FALLBACK_PROVIDER, "indofinity", "Fallback provider must be indofinity");
+
+  const manager = new TikTokProviderManager({ connectTicketEnforcer: allowAllTickets });
   await manager.initialize();
 
-  assert.equal(manager.getProvider(), "indofinity", "Default initialized provider must be indofinity");
+  assert.equal(manager.getProvider(), "custom_beta", "Default initialized provider must be SA-CHAOS Signer");
 
   const status = manager.getStatus();
-  assert.equal(status.selectedProvider, "indofinity");
-  assert.equal(status.channel, "Stable");
-  assert.equal(status.isCustomBeta, false);
+  assert.equal(status.selectedProvider, "custom_beta");
+  assert.equal(status.providerRole, "primary");
+  assert.equal(status.isCustomBeta, true);
+  assert.equal(status.autoFallbackEnabled, true);
+  assert.equal(status.fallbackActive, false);
 
-  // In IndoFinity mode, signer token manager must NOT have cached JWT or active refresh timers
+  // Switching to IndoFinity fallback must clean up signer JWT & timers
+  await manager.setProvider(TIKTOK_PROVIDERS.INDOFINITY, { saveConfig: false });
+  assert.equal(manager.getProvider(), "indofinity");
   assert.equal(manager.signerTokenManager.cachedJwt, null);
   assert.equal(manager.signerTokenManager._refreshTimer, null);
 
@@ -157,6 +165,9 @@ test("B. JWT Token Manager: token acquisition, deduplication, caching, and rejec
 // Test Suite C: TikTok Session Auth & Cookie Validation & Disk Persistence
 // ─────────────────────────────────────────────────────────────────────────────
 test("C. TikTok Auth Session: cookie completeness check and identity verification", async (t) => {
+  try {
+    if (fs.existsSync(testStoragePath)) fs.unlinkSync(testStoragePath);
+  } catch {}
   const auth = new TikTokAuthSessionManager({ storagePath: testStoragePath });
 
   assert.equal(auth.isAuthenticated(), false);
@@ -326,6 +337,8 @@ test("E. Provider Switching: IndoFinity <-> Custom Beta with safe resource clean
 
   const manager = new TikTokProviderManager({
     authSessionManager: auth,
+    initialProvider: TIKTOK_PROVIDERS.INDOFINITY,
+    connectTicketEnforcer: allowAllTickets,
   });
 
   manager.customConnector.connectionFactory = mockFactory;
@@ -335,7 +348,7 @@ test("E. Provider Switching: IndoFinity <-> Custom Beta with safe resource clean
     disconnect: () => {},
   });
 
-  // Start in default IndoFinity
+  // Start in IndoFinity fallback
   assert.equal(manager.getProvider(), TIKTOK_PROVIDERS.INDOFINITY);
 
   // Switch IndoFinity -> Custom Beta
@@ -395,6 +408,8 @@ test("F. Event Compatibility: chat and gift normalization without duplication", 
   const manager = new TikTokProviderManager({
     authSessionManager: auth,
     handler: mockHandler,
+    initialProvider: TIKTOK_PROVIDERS.INDOFINITY,
+    connectTicketEnforcer: allowAllTickets,
   });
 
   manager.customConnector.connectionFactory = mockFactory;
@@ -452,6 +467,8 @@ test("G. License Owner deduplication: repeated updateLicenseOwner calls do not r
 
   const manager = new TikTokProviderManager({
     authSessionManager: auth,
+    initialProvider: TIKTOK_PROVIDERS.INDOFINITY,
+    connectTicketEnforcer: allowAllTickets,
   });
 
   manager.customConnector.connectionFactory = mockFactory;
@@ -541,4 +558,108 @@ test("H. Event Normalization: tiktok-live-connector v2.5+ gift and chat payloads
   assert.equal(chat.comment, "putar dQw4w9WgXcQ");
   assert.equal(chat.message, "putar dQw4w9WgXcQ");
   assert.equal(chat.content, "putar dQw4w9WgXcQ");
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite I: Auto-Fallback to IndoFinity on Signer Failure & Primary Recovery
+// ─────────────────────────────────────────────────────────────────────────────
+test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind violation blocks both, retry restores Signer", async () => {
+  const auth = new TikTokAuthSessionManager({ storagePath: testStoragePath });
+  auth.setSessionFromCookies(
+    {
+      sessionid: "sess_fb",
+      sessionid_ss: "sess_fb",
+      sid_tt: "sid_fb",
+      ttwid: "ttwid_fb",
+      "tt-target-idc": "maliva",
+    },
+    "@fallback_streamer"
+  );
+
+  let indofinitySetupCalled = 0;
+  const mockHandler = {
+    SetupTiktok: () => {
+      indofinitySetupCalled++;
+    },
+  };
+
+  let signerShouldFail = true;
+  const mockFactory = () => {
+    const emitter = new EventEmitter();
+    emitter.connect = async () => {
+      if (signerShouldFail) {
+        throw new TikTokConnectorError(ERROR_CODES.SIGNER_UNAVAILABLE, "Signer 503 Service Unavailable");
+      }
+      return { roomId: "555111" };
+    };
+    emitter.disconnect = () => {};
+    return emitter;
+  };
+
+  const manager = new TikTokProviderManager({
+    authSessionManager: auth,
+    handler: mockHandler,
+    autoFallbackEnabled: true,
+    connectTicketEnforcer: allowAllTickets,
+  });
+
+  manager.customConnector.connectionFactory = mockFactory;
+  manager.liveMonitor.connectionFactory = () => ({
+    fetchIsLive: async () => true,
+    fetchRoomId: async () => "555111",
+    disconnect: () => {},
+  });
+
+  global.tokenOwner = "fallback_streamer";
+  await manager.initialize();
+
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(manager.getProvider(), TIKTOK_PROVIDERS.INDOFINITY, "Must auto-fallback to IndoFinity when Signer fails");
+  const fbStatus = manager.getStatus();
+  assert.equal(fbStatus.fallbackActive, true);
+  assert.equal(fbStatus.providerRole, "auto_fallback");
+  assert.match(fbStatus.fallbackReason, /503 Service Unavailable/);
+  assert.ok(indofinitySetupCalled >= 1, "IndoFinity SetupTiktok must be invoked on fallback");
+
+  // Retry primary signer after signer recovers
+  signerShouldFail = false;
+  const recovered = await manager.retryPrimarySigner();
+  assert.equal(manager.getProvider(), TIKTOK_PROVIDERS.CUSTOM_BETA);
+  assert.equal(recovered.fallbackActive, false);
+  assert.equal(recovered.providerRole, "primary");
+  assert.equal(manager.customConnector.isConnected(), true);
+
+  manager.dispose();
+
+  // Security check: Bind/Connect-Ticket violation MUST NOT bypass via fallback
+  let fallbackCalledOnBindBlock = 0;
+  const blockedManager = new TikTokProviderManager({
+    authSessionManager: auth,
+    handler: { SetupTiktok: () => { fallbackCalledOnBindBlock++; } },
+    autoFallbackEnabled: true,
+    connectTicketEnforcer: async () => ({
+      allowed: false,
+      code: "TIKTOK_MISMATCH",
+      message: "Target does not match bound TikTok account.",
+    }),
+  });
+  blockedManager.customConnector.connectionFactory = mockFactory;
+  blockedManager.liveMonitor.connectionFactory = () => ({
+    fetchIsLive: async () => true,
+    fetchRoomId: async () => "555111",
+    disconnect: () => {},
+  });
+
+  await blockedManager.initialize();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(blockedManager.getProvider(), TIKTOK_PROVIDERS.CUSTOM_BETA, "Bind block must stay blocked without bypassing to fallback");
+  assert.equal(blockedManager.fallbackActive, false);
+  assert.equal(fallbackCalledOnBindBlock, 0);
+  assert.equal(blockedManager.lastConnectBlockError?.code, "TIKTOK_MISMATCH");
+
+  blockedManager.dispose();
+  try {
+    if (fs.existsSync(testStoragePath)) fs.unlinkSync(testStoragePath);
+  } catch {}
 });

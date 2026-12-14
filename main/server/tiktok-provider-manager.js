@@ -1,6 +1,8 @@
 import {
   TIKTOK_PROVIDERS,
   DEFAULT_PROVIDER,
+  FALLBACK_PROVIDER,
+  AUTO_FALLBACK_ENABLED_DEFAULT,
   SIGNING_SERVERS,
   DEFAULT_SIGNING_SERVER,
   ROOM_STATUS,
@@ -12,6 +14,8 @@ import {
 export {
   TIKTOK_PROVIDERS,
   DEFAULT_PROVIDER,
+  FALLBACK_PROVIDER,
+  AUTO_FALLBACK_ENABLED_DEFAULT,
   SIGNING_SERVERS,
   DEFAULT_SIGNING_SERVER,
   ROOM_STATUS,
@@ -27,17 +31,39 @@ import { GeneralConfig, writeJson, APP_DATA_ROOT } from "./shared.js";
 import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
 import path from "path";
 
+const NON_FALLBACK_ERROR_CODES = new Set([
+  "TIKTOK_NOT_BOUND",
+  "TIKTOK_MISMATCH",
+  "UNAUTHORIZED",
+  ERROR_CODES.TIKTOK_COOKIES_INCOMPLETE,
+  ERROR_CODES.LICENSE_OWNER_MISMATCH,
+]);
+
 /**
  * Centralized Provider Manager for SA-CHAOS TikTok LIVE Dual Provider System.
- * - Provider A: IndoFinity (Stable / Default)
- * - Provider B: SA-CHAOS Custom Connector (Public Beta)
+ * - Primary / Default Provider: SA-CHAOS Live Signer (custom_beta -> https://signer.sa-chaos.id)
+ * - Fallback / Backup Provider: IndoFinity Desktop Connector (indofinity -> localhost:62030)
  * Ensures only ONE provider is authoritative at any given time.
- * Coordinates room status detection, JWT lifecycle, TikTok session authentication, and safe switching.
+ * Automatically fails over to IndoFinity if the primary Signer fails (when autoFallbackEnabled is true),
+ * while strictly enforcing EdDSA server-signed connect tickets on BOTH providers.
  */
 export class TikTokProviderManager {
   constructor(options = {}) {
     this.handler = options.handler || null; // Reference to TikTokHandler (tiktok.js)
-    this.activeProvider = DEFAULT_PROVIDER;
+    this.activeProvider = options.initialProvider || DEFAULT_PROVIDER;
+    this.connectTicketEnforcer = options.connectTicketEnforcer || requestAndVerifyConnectTicket;
+
+    this.autoFallbackEnabled =
+      options.autoFallbackEnabled !== undefined
+        ? Boolean(options.autoFallbackEnabled)
+        : GeneralConfig?.Tiktok?.AutoFallbackIndofinity !== undefined
+          ? Boolean(GeneralConfig.Tiktok.AutoFallbackIndofinity)
+          : AUTO_FALLBACK_ENABLED_DEFAULT;
+
+    this.fallbackActive = false;
+    this.fallbackReason = null;
+    this.fallbackSince = null;
+    this._pendingFallbackReason = null;
 
     this.signerTokenManager = new SignerTokenManager({
       gtaPath: GeneralConfig?.General?.GTA_PATH || "",
@@ -48,18 +74,20 @@ export class TikTokProviderManager {
     this.liveMonitor = new TikTokLiveMonitor({
       onLiveStarted: ({ roomId, username }) => this._handleStreamerBecameLive(roomId, username),
       onLiveEnded: () => this._handleStreamerEndedLive(),
-      onStatusChanged: (status) => this._emitStatusUpdate(),
+      onStatusChanged: () => this._emitStatusUpdate(),
     });
 
+    const savedServer = GeneralConfig?.Tiktok?.SigningServer || DEFAULT_SIGNING_SERVER;
     this.customConnector = new CustomTikTokConnector({
       signerTokenManager: this.signerTokenManager,
       authSessionManager: this.authSessionManager,
+      signerServer: SIGNING_SERVERS[savedServer] ? savedServer : DEFAULT_SIGNING_SERVER,
       onEvent: (event) => this._handleCustomLiveEvent(event),
       onStreamEnd: () => {
         this.liveMonitor.handleLiveEnded();
         this._startOfflineMonitoringIfNeeded();
       },
-      onStatusChanged: (status) => {
+      onStatusChanged: (status, extra = {}) => {
         if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.handler) {
           const connected = status === CONNECTION_STATUS.CONNECTED;
           if (connected) {
@@ -74,6 +102,30 @@ export class TikTokProviderManager {
           }
         }
         this._emitStatusUpdate();
+
+        // Trigger automatic fallback to IndoFinity when primary Signer fails or exhausts reconnects
+        if (
+          this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA &&
+          this.autoFallbackEnabled &&
+          !this._disposed &&
+          (status === CONNECTION_STATUS.ERROR || extra?.reconnectExhausted)
+        ) {
+          const code = extra?.errorCode || this.customConnector.lastError?.code || "";
+          if (!NON_FALLBACK_ERROR_CODES.has(code)) {
+            const reason =
+              extra?.error ||
+              this.customConnector.lastError?.message ||
+              "SA-CHAOS Signer gagal terhubung";
+            if (this._isSwitching) {
+              // Defer until setProvider finishes releasing _isSwitching
+              this._pendingFallbackReason = reason;
+            } else {
+              this.triggerFallbackToIndofinity(reason).catch((err) => {
+                console.error("[TikTokProviderManager] Auto-fallback ke IndoFinity gagal:", err?.message || err);
+              });
+            }
+          }
+        }
       },
     });
 
@@ -85,7 +137,7 @@ export class TikTokProviderManager {
 
   async enforceConnectTicket(targetUsername, connector = "custom_beta") {
     const auth = global.saChaosAuthSession || {};
-    const result = await requestAndVerifyConnectTicket({
+    const result = await this.connectTicketEnforcer({
       target: targetUsername,
       connector,
       accessToken: auth.accessToken || null,
@@ -125,7 +177,7 @@ export class TikTokProviderManager {
   }
 
   /**
-   * Initializes provider based on current GeneralConfig.
+   * Initializes provider based on current GeneralConfig (defaults to SA-CHAOS Live Signer).
    */
   async initialize() {
     if (this._initialized) return;
@@ -136,15 +188,23 @@ export class TikTokProviderManager {
       await this.authSessionManager.restoreSession();
     }
 
+    if (GeneralConfig?.Tiktok?.SigningServer && SIGNING_SERVERS[GeneralConfig.Tiktok.SigningServer]) {
+      this.customConnector.setSignerServer(GeneralConfig.Tiktok.SigningServer);
+    }
+
+    if (GeneralConfig?.Tiktok?.AutoFallbackIndofinity !== undefined) {
+      this.autoFallbackEnabled = Boolean(GeneralConfig.Tiktok.AutoFallbackIndofinity);
+    }
+
     const savedProvider =
       GeneralConfig?.Tiktok?.Provider ||
       GeneralConfig?.General?.TiktokProvider ||
       DEFAULT_PROVIDER;
 
     const targetProvider =
-      savedProvider === TIKTOK_PROVIDERS.CUSTOM_BETA
-        ? TIKTOK_PROVIDERS.CUSTOM_BETA
-        : TIKTOK_PROVIDERS.INDOFINITY;
+      savedProvider === TIKTOK_PROVIDERS.INDOFINITY
+        ? TIKTOK_PROVIDERS.INDOFINITY
+        : TIKTOK_PROVIDERS.CUSTOM_BETA;
 
     console.log(`[TikTokProviderManager] Menginisialisasi provider TikTok: ${targetProvider}`);
     await this.setProvider(targetProvider, { saveConfig: false });
@@ -155,16 +215,95 @@ export class TikTokProviderManager {
   }
 
   /**
-   * Resolves the fixed License Owner from license validation.
+   * Resolves the fixed target streamer from bound SA-CHAOS auth session or license validation.
    */
   getLicenseOwner() {
     return (
+      global.saChaosAuthSession?.tiktok_username ||
       global.tokenOwner ||
       global.gameClientOwner ||
       GeneralConfig?.Tiktok?.owner ||
       this.handler?.tokenOwner ||
       ""
     ).replace(/^@+/, "").trim();
+  }
+
+  setSigningServer(serverId, { saveConfig = true } = {}) {
+    const clean = String(serverId || "").trim();
+    const target = SIGNING_SERVERS[clean];
+    if (!target || target.status !== "active") {
+      return { ok: false, message: `Signing server "${clean}" tidak tersedia atau belum aktif.` };
+    }
+    this.customConnector.setSignerServer(clean);
+
+    if (saveConfig) {
+      if (!GeneralConfig.Tiktok) GeneralConfig.Tiktok = {};
+      GeneralConfig.Tiktok.SigningServer = clean;
+      try {
+        writeJson(path.join(APP_DATA_ROOT, "config.json"), GeneralConfig);
+      } catch (err) {
+        console.error("[TikTokProviderManager] Gagal menyimpan SigningServer ke config.json:", err);
+      }
+    }
+
+    if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.customConnector.isConnected()) {
+      this.customConnector.disconnect();
+      this._activateProvider(TIKTOK_PROVIDERS.CUSTOM_BETA).catch(() => {});
+    }
+
+    this._emitStatusUpdate();
+    return { ok: true, signingServerId: clean, signingServer: target.name, signingServerUrl: target.url };
+  }
+
+  setAutoFallback(enabled, { saveConfig = true } = {}) {
+    this.autoFallbackEnabled = Boolean(enabled);
+    if (saveConfig) {
+      if (!GeneralConfig.Tiktok) GeneralConfig.Tiktok = {};
+      GeneralConfig.Tiktok.AutoFallbackIndofinity = this.autoFallbackEnabled;
+      try {
+        writeJson(path.join(APP_DATA_ROOT, "config.json"), GeneralConfig);
+      } catch (err) {
+        console.error("[TikTokProviderManager] Gagal menyimpan AutoFallbackIndofinity:", err);
+      }
+    }
+    this._emitStatusUpdate();
+    return { ok: true, autoFallbackEnabled: this.autoFallbackEnabled };
+  }
+
+  /**
+   * Automatically fails over to IndoFinity when the primary SA-CHAOS Signer fails.
+   * Does not overwrite the user's preferred primary provider on disk so next restart or retry uses Signer.
+   */
+  async triggerFallbackToIndofinity(reason = "SA-CHAOS Signer tidak terjangkau") {
+    if (this._disposed || this.activeProvider === FALLBACK_PROVIDER) {
+      return { switched: false };
+    }
+
+    console.warn(`[TikTokProviderManager] Auto-Fallback aktif -> beralih ke IndoFinity. Alasan: ${reason}`);
+    this.fallbackActive = true;
+    this.fallbackReason = String(reason || "SA-CHAOS Signer gagal terhubung");
+    this.fallbackSince = new Date().toISOString();
+
+    await this.setProvider(FALLBACK_PROVIDER, { saveConfig: false, isAutoFallback: true });
+    return {
+      switched: true,
+      provider: this.activeProvider,
+      fallbackActive: this.fallbackActive,
+      fallbackReason: this.fallbackReason,
+    };
+  }
+
+  /**
+   * Recovers from IndoFinity fallback back to the primary SA-CHAOS Live Signer.
+   */
+  async retryPrimarySigner() {
+    this.fallbackActive = false;
+    this.fallbackReason = null;
+    this.fallbackSince = null;
+    this._pendingFallbackReason = null;
+    this.customConnector.lastError = null;
+    await this.setProvider(TIKTOK_PROVIDERS.CUSTOM_BETA, { saveConfig: true });
+    return this.getStatus();
   }
 
   /**
@@ -174,16 +313,39 @@ export class TikTokProviderManager {
     const licenseOwner = this.getLicenseOwner();
     const connectedAs = this.authSessionManager.getConnectedAs();
     const isCustom = this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA;
+    const serverId = this.customConnector.signerServer || DEFAULT_SIGNING_SERVER;
+    const serverObj = SIGNING_SERVERS[serverId] || SIGNING_SERVERS.los_santos;
+
+    const sharedSignerMeta = {
+      defaultProvider: DEFAULT_PROVIDER,
+      fallbackProvider: FALLBACK_PROVIDER,
+      signingServer: serverObj.name,
+      signingServerId: serverObj.id,
+      signingServerUrl: serverObj.url,
+      availableSigningServers: Object.values(SIGNING_SERVERS).map((s) => ({
+        id: s.id,
+        name: s.name,
+        url: s.url,
+        status: s.status,
+      })),
+      autoFallbackEnabled: this.autoFallbackEnabled,
+      fallbackActive: this.fallbackActive,
+      fallbackReason: this.fallbackReason,
+      fallbackSince: this.fallbackSince,
+      jwtReady: Boolean(this.signerTokenManager?.cachedJwt && this.signerTokenManager.expiresAtMs > Date.now()),
+    };
 
     if (!isCustom) {
-      // IndoFinity status
+      // IndoFinity status (Fallback or Manual Backup)
       const indoStatus = this.handler?.indofinityStatus || {};
       const isLive = Boolean(indoStatus.live || this.handler?.isLive || global.isLive);
       const isConnected = Boolean(indoStatus.connected || global.TikTokGatewayStatus === "Connected");
 
       return {
+        ...sharedSignerMeta,
         selectedProvider: TIKTOK_PROVIDERS.INDOFINITY,
-        channel: "Stable",
+        providerRole: this.fallbackActive ? "auto_fallback" : "manual_fallback",
+        channel: this.fallbackActive ? "IndoFinity (Auto Fallback)" : "IndoFinity (Fallback)",
         isCustomBeta: false,
         licenseOwner: licenseOwner ? `@${licenseOwner}` : "",
         connectedAs: indoStatus.uniqueId ? `@${indoStatus.uniqueId}` : (licenseOwner ? `@${licenseOwner}` : ""),
@@ -191,36 +353,34 @@ export class TikTokProviderManager {
         roomStatus: isLive ? ROOM_STATUS.LIVE : (indoStatus.ok ? ROOM_STATUS.OFFLINE : ROOM_STATUS.UNKNOWN),
         connectionStatus: isConnected ? CONNECTION_STATUS.CONNECTED : CONNECTION_STATUS.DISCONNECTED,
         indofinityOnline: isConnected,
-        isAuthenticated: true,
+        isAuthenticated: this.authSessionManager.isAuthenticated(),
+        signerAuthenticated: this.authSessionManager.isAuthenticated(),
         connectBlockError: this.lastConnectBlockError,
-        error: this.lastConnectBlockError?.message || null,
+        error: this.lastConnectBlockError?.message || this.fallbackReason || null,
       };
     }
 
-    // Custom Beta status
-    const serverId = this.customConnector.signerServer || DEFAULT_SIGNING_SERVER;
-    const serverObj = SIGNING_SERVERS[serverId] || SIGNING_SERVERS.los_santos;
-
+    // SA-CHAOS Live Signer (Primary / Default) status
     return {
+      ...sharedSignerMeta,
       selectedProvider: TIKTOK_PROVIDERS.CUSTOM_BETA,
-      channel: "Public Beta",
+      providerRole: "primary",
+      channel: "SA-CHAOS Signer (Default)",
       isCustomBeta: true,
       licenseOwner: licenseOwner ? `@${licenseOwner}` : "",
       connectedAs: connectedAs || "",
       watchingLive: licenseOwner ? `@${licenseOwner}` : "",
-      signingServer: serverObj.name,
-      signingServerId: serverObj.id,
-      availableSigningServers: Object.values(SIGNING_SERVERS).map((s) => ({
-        id: s.id,
-        name: s.name,
-        status: s.status,
-      })),
       roomStatus: this.liveMonitor.roomStatus,
       connectionStatus: this.customConnector.connectionStatus,
       roomId: this.customConnector.roomId || this.liveMonitor.currentRoomId,
       isAuthenticated: this.authSessionManager.isAuthenticated(),
+      signerAuthenticated: this.authSessionManager.isAuthenticated(),
       connectBlockError: this.lastConnectBlockError,
-      error: this.lastConnectBlockError?.message || this.customConnector.lastError?.message || this.liveMonitor.lastError?.message || null,
+      error:
+        this.lastConnectBlockError?.message ||
+        this.customConnector.lastError?.message ||
+        this.liveMonitor.lastError?.message ||
+        null,
     };
   }
 
@@ -236,17 +396,24 @@ export class TikTokProviderManager {
   /**
    * Switches the active TikTok provider with guaranteed isolation & cleanup.
    */
-  async setProvider(newProvider, options = { saveConfig: true }) {
+  async setProvider(newProvider, options = { saveConfig: true, isAutoFallback: false }) {
     if (this._disposed) return;
 
     const normalized =
-      newProvider === TIKTOK_PROVIDERS.CUSTOM_BETA
-        ? TIKTOK_PROVIDERS.CUSTOM_BETA
-        : TIKTOK_PROVIDERS.INDOFINITY;
+      newProvider === TIKTOK_PROVIDERS.INDOFINITY
+        ? TIKTOK_PROVIDERS.INDOFINITY
+        : TIKTOK_PROVIDERS.CUSTOM_BETA;
 
     // Guard: Prevent concurrent or recursive switching loops
     if (this._isSwitching) {
       return;
+    }
+
+    // Manual switch clears auto-fallback banner state
+    if (!options?.isAutoFallback) {
+      this.fallbackActive = false;
+      this.fallbackReason = null;
+      this.fallbackSince = null;
     }
 
     // Guard: No-op if target provider is already active and initialized
@@ -257,17 +424,24 @@ export class TikTokProviderManager {
         !this.customConnector._isConnecting
       ) {
         this._isSwitching = true;
+        this._pendingFallbackReason = null;
         try {
           await this._activateProvider(normalized);
           this._emitStatusUpdate();
         } finally {
           this._isSwitching = false;
         }
+        if (this._pendingFallbackReason && this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.autoFallbackEnabled) {
+          const pending = this._pendingFallbackReason;
+          this._pendingFallbackReason = null;
+          await this.triggerFallbackToIndofinity(pending);
+        }
       }
       return;
     }
 
     this._isSwitching = true;
+    this._pendingFallbackReason = null;
     try {
       const prevProvider = this.activeProvider;
       this.activeProvider = normalized;
@@ -279,19 +453,13 @@ export class TikTokProviderManager {
       }
 
       // 2. Persist configuration
-      if (options.saveConfig) {
+      if (options?.saveConfig) {
         if (!GeneralConfig.Tiktok) GeneralConfig.Tiktok = {};
         if (!GeneralConfig.General) GeneralConfig.General = {};
 
         GeneralConfig.Tiktok.Provider = normalized;
         GeneralConfig.General.TiktokProvider = normalized;
-
-        // In IndoFinity mode, ensure TiktokUseIndofinity is set
-        if (normalized === TIKTOK_PROVIDERS.INDOFINITY) {
-          GeneralConfig.Tiktok.TiktokUseIndofinity = true;
-        } else {
-          GeneralConfig.Tiktok.TiktokUseIndofinity = false;
-        }
+        GeneralConfig.Tiktok.TiktokUseIndofinity = normalized === TIKTOK_PROVIDERS.INDOFINITY;
 
         try {
           writeJson(path.join(APP_DATA_ROOT, "config.json"), GeneralConfig);
@@ -308,11 +476,17 @@ export class TikTokProviderManager {
     } finally {
       this._isSwitching = false;
     }
+
+    if (this._pendingFallbackReason && this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.autoFallbackEnabled) {
+      const pending = this._pendingFallbackReason;
+      this._pendingFallbackReason = null;
+      await this.triggerFallbackToIndofinity(pending);
+    }
   }
 
   async _deactivateProvider(provider) {
     if (provider === TIKTOK_PROVIDERS.CUSTOM_BETA) {
-      console.log("[TikTokProviderManager] Menghentikan Custom Connector & Room Monitoring...");
+      console.log("[TikTokProviderManager] Menghentikan SA-CHAOS Signer Connector & Room Monitoring...");
       this.liveMonitor.stopMonitoring();
       this.customConnector.disconnect();
       this.signerTokenManager.invalidate();
@@ -346,14 +520,13 @@ export class TikTokProviderManager {
         console.warn(`[TikTokProviderManager] Koneksi IndoFinity ditolak (${gate.code}): ${gate.message}`);
         return;
       }
-      // Revert to stable IndoFinity mode directly without recursive reloadConfigFromGeneral
       if (this.handler && typeof this.handler.SetupTiktok === "function") {
         this.handler.SetupTiktok();
       }
       return;
     }
 
-    // Custom Beta Mode: Guard if already connected or actively connecting to this licenseOwner
+    // SA-CHAOS Live Signer (Primary / Default): Guard if already connected or actively connecting
     if (
       (this.customConnector.isConnected() || this.customConnector._isConnecting) &&
       this.customConnector.targetUsername &&
@@ -362,41 +535,39 @@ export class TikTokProviderManager {
       return;
     }
 
-    console.info(`[TikTokProviderManager] Mengaktifkan Custom Connector Beta untuk License Owner: @${licenseOwner || 'unknown'}`);
+    console.info(`[TikTokProviderManager] Mengaktifkan SA-CHAOS Live Signer untuk @${licenseOwner || "unknown"}`);
     this.signerTokenManager.setGtaPath(GeneralConfig?.General?.GTA_PATH || "");
     this.liveMonitor.setTargetUsername(licenseOwner);
     this.customConnector.setTargetUsername(licenseOwner);
 
-    // If streamer username is not available yet, wait for token validation
     if (!licenseOwner) {
-      console.warn("[TikTokProviderManager] License Owner belum terdeteksi. Menunggu validasi token...");
+      console.warn("[TikTokProviderManager] Target TikTok belum terdeteksi. Menunggu bind akun atau validasi lisensi...");
       return;
     }
 
-    // If TikTok authentication is not completed, try restoring from disk/partition first
+    // Restore TikTok browser session if needed
     if (!this.authSessionManager.isAuthenticated() && typeof this.authSessionManager.restoreSession === "function") {
       await this.authSessionManager.restoreSession();
     }
 
-    // If still not authenticated, we cannot start connection
     if (!this.authSessionManager.isAuthenticated()) {
-      console.info("[TikTokProviderManager] Sesi login TikTok belum tersedia. Silakan login akun TikTok di General Config.");
+      console.info("[TikTokProviderManager] Sesi login TikTok belum tersedia. Login di TikTok Live Hub untuk mengaktifkan SA-CHAOS Signer.");
       return;
     }
 
     // Enforce server-signed EdDSA connect-ticket before connecting to TikTok LIVE
     const gate = await this.enforceConnectTicket(licenseOwner, "custom_beta");
     if (!gate.allowed) {
-      console.warn(`[TikTokProviderManager] Koneksi TikTok LIVE ditolak (${gate.code}): ${gate.message}`);
+      console.warn(`[TikTokProviderManager] Koneksi SA-CHAOS Signer ditolak (${gate.code}): ${gate.message}`);
       return;
     }
 
     // Preflight room status check
     const statusResult = await this.liveMonitor.checkLiveStatus(licenseOwner);
     if (statusResult.isLive && statusResult.status === ROOM_STATUS.LIVE) {
-      console.info(`[TikTokProviderManager] Streamer @${licenseOwner} terdeteksi LIVE! Memulai koneksi WebSocket...`);
+      console.info(`[TikTokProviderManager] Streamer @${licenseOwner} terdeteksi LIVE! Memulai koneksi SA-CHAOS Signer...`);
       await this.customConnector.connect().catch((err) => {
-        console.error("[TikTokProviderManager] Error initial connect:", err.message);
+        console.error("[TikTokProviderManager] Error initial connect via Signer:", err.message);
       });
     } else {
       console.info(`[TikTokProviderManager] Streamer @${licenseOwner} saat ini OFFLINE. Memulai monitoring offline...`);
@@ -419,7 +590,7 @@ export class TikTokProviderManager {
       console.warn(`[TikTokProviderManager] Koneksi ke LIVE @${username} ditolak (${gate.code}): ${gate.message}`);
       return;
     }
-    console.info(`[TikTokProviderManager] Menghubungkan ke LIVE @${username} (Room ID: ${roomId})...`);
+    console.info(`[TikTokProviderManager] Menghubungkan ke LIVE @${username} via SA-CHAOS Signer (Room ID: ${roomId})...`);
     try {
       await this.customConnector.connect();
     } catch (err) {
@@ -435,7 +606,7 @@ export class TikTokProviderManager {
   }
 
   /**
-   * Forwards normalized events from Custom Beta into the existing SA-CHAOS pipeline.
+   * Forwards normalized events from SA-CHAOS Signer into the existing SA-CHAOS pipeline.
    */
   _handleCustomLiveEvent(event) {
     if (!this.handler || this.activeProvider !== TIKTOK_PROVIDERS.CUSTOM_BETA) {
@@ -451,7 +622,7 @@ export class TikTokProviderManager {
   }
 
   /**
-   * Refreshes target License Owner when license is re-validated.
+   * Refreshes target owner when account binding or license is updated.
    */
   updateLicenseOwner(newOwner) {
     const clean = (newOwner || "").replace(/^@+/, "").trim();
@@ -464,7 +635,6 @@ export class TikTokProviderManager {
     this.customConnector.setTargetUsername(clean);
 
     if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA) {
-      // If already connected or connecting to the exact same owner, skip re-activating
       if (isSameOwner && (this.customConnector.isConnected() || this.customConnector._isConnecting)) {
         return;
       }

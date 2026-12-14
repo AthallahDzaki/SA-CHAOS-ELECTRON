@@ -156,7 +156,17 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
       if (global.TikTokProviderManager) {
         return { status: 'success', data: global.TikTokProviderManager.getStatus() };
       }
-      return { status: 'success', data: { selectedProvider: 'indofinity', channel: 'Stable' } };
+      return {
+        status: 'success',
+        data: {
+          selectedProvider: 'custom_beta',
+          defaultProvider: 'custom_beta',
+          fallbackProvider: 'indofinity',
+          channel: 'SA-CHAOS Signer (Default)',
+          autoFallbackEnabled: true,
+          fallbackActive: false,
+        },
+      };
     } catch (error) {
       return { status: 'error', message: error.message };
     }
@@ -164,11 +174,49 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
 
   ipcMain.handle('tiktok:switch-provider', async (_event, provider) => {
     try {
-      const clean = String(provider).toLowerCase() === 'custom_beta' ? 'custom_beta' : 'indofinity';
+      const clean = String(provider).toLowerCase() === 'indofinity' ? 'indofinity' : 'custom_beta';
       if (global.TikTokProviderManager) {
         await global.TikTokProviderManager.setProvider(clean);
       }
-      return { status: 'success', provider: clean };
+      return {
+        status: 'success',
+        provider: clean,
+        data: global.TikTokProviderManager ? global.TikTokProviderManager.getStatus() : null,
+      };
+    } catch (error) {
+      return { status: 'error', message: error.message };
+    }
+  });
+
+  ipcMain.handle('tiktok:update-provider-config', async (_event, payload = {}) => {
+    try {
+      if (global.TikTokProviderManager) {
+        if (payload.signingServer !== undefined) {
+          const res = global.TikTokProviderManager.setSigningServer(payload.signingServer);
+          if (!res.ok) return { status: 'error', message: res.message };
+        }
+        if (payload.autoFallbackEnabled !== undefined) {
+          global.TikTokProviderManager.setAutoFallback(Boolean(payload.autoFallbackEnabled));
+        }
+        if (payload.provider !== undefined) {
+          const clean = String(payload.provider).toLowerCase() === 'indofinity' ? 'indofinity' : 'custom_beta';
+          await global.TikTokProviderManager.setProvider(clean);
+        }
+        return { status: 'success', data: global.TikTokProviderManager.getStatus() };
+      }
+      return { status: 'error', message: 'TikTokProviderManager is not initialized.' };
+    } catch (error) {
+      return { status: 'error', message: error.message };
+    }
+  });
+
+  ipcMain.handle('tiktok:retry-signer', async () => {
+    try {
+      if (global.TikTokProviderManager) {
+        const data = await global.TikTokProviderManager.retryPrimarySigner();
+        return { status: 'success', data };
+      }
+      return { status: 'error', message: 'TikTokProviderManager is not initialized.' };
     } catch (error) {
       return { status: 'error', message: error.message };
     }

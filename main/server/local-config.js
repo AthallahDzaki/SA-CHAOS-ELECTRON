@@ -11,7 +11,14 @@ import { fetchIndofinityStatus, extractIndofinityToken, verifyTokenOwner, normal
 import { captureTikTokCookies } from "./tiktok-cookie.js";
 import { globalTikTokAuthManager } from "./tiktok-auth-session.js";
 import { globalTikTokProviderManager } from "./tiktok-provider-manager.js";
-import { TIKTOK_PROVIDERS } from "./tiktok-constants.js";
+import {
+  TIKTOK_PROVIDERS,
+  DEFAULT_PROVIDER,
+  FALLBACK_PROVIDER,
+  DEFAULT_SIGNING_SERVER,
+  SIGNING_SERVERS,
+  AUTO_FALLBACK_ENABLED_DEFAULT,
+} from "./tiktok-constants.js";
 import { getLatestHeartbeatData, runHeartbeatCheck } from "./heartbeat.js";
 import { exclusiveManager } from "./exclusive.js";
 import { extractSaweriaStreamKey } from "./saweria-mediashare-client.js";
@@ -2294,14 +2301,35 @@ export class LocalConfigHandler {
 
     router.get("/tiktok-provider/status", (req, res) => {
       try {
+        const cfg = this.getConfig();
+        const serverId = cfg?.Tiktok?.SigningServer || DEFAULT_SIGNING_SERVER;
+        const serverObj = SIGNING_SERVERS[serverId] || SIGNING_SERVERS.los_santos;
         const status = global.TikTokProviderManager
           ? global.TikTokProviderManager.getStatus()
           : {
-              selectedProvider: TIKTOK_PROVIDERS.INDOFINITY,
-              channel: "Stable",
-              isCustomBeta: false,
+              selectedProvider: cfg?.Tiktok?.Provider || DEFAULT_PROVIDER,
+              defaultProvider: DEFAULT_PROVIDER,
+              fallbackProvider: FALLBACK_PROVIDER,
+              providerRole: (cfg?.Tiktok?.Provider || DEFAULT_PROVIDER) === TIKTOK_PROVIDERS.INDOFINITY ? "manual_fallback" : "primary",
+              channel: (cfg?.Tiktok?.Provider || DEFAULT_PROVIDER) === TIKTOK_PROVIDERS.INDOFINITY ? "IndoFinity (Fallback)" : "SA-CHAOS Signer (Default)",
+              isCustomBeta: (cfg?.Tiktok?.Provider || DEFAULT_PROVIDER) === TIKTOK_PROVIDERS.CUSTOM_BETA,
+              signingServer: serverObj.name,
+              signingServerId: serverObj.id,
+              signingServerUrl: serverObj.url,
+              availableSigningServers: Object.values(SIGNING_SERVERS).map((s) => ({
+                id: s.id,
+                name: s.name,
+                url: s.url,
+                status: s.status,
+              })),
+              autoFallbackEnabled: cfg?.Tiktok?.AutoFallbackIndofinity !== false,
+              fallbackActive: false,
+              fallbackReason: null,
               roomStatus: "unknown",
               connectionStatus: "disconnected",
+              isAuthenticated: globalTikTokAuthManager.isAuthenticated(),
+              signerAuthenticated: globalTikTokAuthManager.isAuthenticated(),
+              connectedAs: globalTikTokAuthManager.getConnectedAs() || "",
             };
         return res.json({ status: "success", data: status });
       } catch (err) {
@@ -2312,15 +2340,89 @@ export class LocalConfigHandler {
     router.post("/tiktok-provider/switch", async (req, res) => {
       try {
         const target = req.body?.provider;
-        const clean = String(target).toLowerCase() === "custom_beta" ? TIKTOK_PROVIDERS.CUSTOM_BETA : TIKTOK_PROVIDERS.INDOFINITY;
+        const clean = String(target).toLowerCase() === "indofinity" ? TIKTOK_PROVIDERS.INDOFINITY : TIKTOK_PROVIDERS.CUSTOM_BETA;
         if (global.TikTokProviderManager) {
           await global.TikTokProviderManager.setProvider(clean);
+        } else {
+          const cfg = this.getConfig();
+          if (!cfg.Tiktok) cfg.Tiktok = {};
+          if (!cfg.General) cfg.General = {};
+          cfg.Tiktok.Provider = clean;
+          cfg.General.TiktokProvider = clean;
+          cfg.Tiktok.TiktokUseIndofinity = clean === TIKTOK_PROVIDERS.INDOFINITY;
+          this.writeJSON(this.configPath, cfg);
         }
         return res.json({
           status: "success",
           provider: clean,
           data: global.TikTokProviderManager ? global.TikTokProviderManager.getStatus() : null,
         });
+      } catch (err) {
+        return res.status(500).json({ status: "error", message: err.message });
+      }
+    });
+
+    router.post("/tiktok-provider/config", async (req, res) => {
+      try {
+        const { signingServer, autoFallbackEnabled, provider } = req.body || {};
+        const cfg = this.getConfig();
+        if (!cfg.Tiktok) cfg.Tiktok = {};
+        if (!cfg.General) cfg.General = {};
+
+        if (signingServer !== undefined) {
+          const cleanServer = String(signingServer).trim();
+          if (!SIGNING_SERVERS[cleanServer] || SIGNING_SERVERS[cleanServer].status !== "active") {
+            return res.status(400).json({
+              status: "error",
+              message: `Signing server "${cleanServer}" tidak tersedia atau belum aktif.`,
+            });
+          }
+          cfg.Tiktok.SigningServer = cleanServer;
+          if (global.TikTokProviderManager) {
+            global.TikTokProviderManager.setSigningServer(cleanServer, { saveConfig: false });
+          }
+        }
+
+        if (autoFallbackEnabled !== undefined) {
+          const enabled = autoFallbackEnabled === true || autoFallbackEnabled === "true";
+          cfg.Tiktok.AutoFallbackIndofinity = enabled;
+          if (global.TikTokProviderManager) {
+            global.TikTokProviderManager.setAutoFallback(enabled, { saveConfig: false });
+          }
+        }
+
+        if (provider !== undefined) {
+          const cleanProvider =
+            String(provider).toLowerCase() === "indofinity"
+              ? TIKTOK_PROVIDERS.INDOFINITY
+              : TIKTOK_PROVIDERS.CUSTOM_BETA;
+          cfg.Tiktok.Provider = cleanProvider;
+          cfg.General.TiktokProvider = cleanProvider;
+          cfg.Tiktok.TiktokUseIndofinity = cleanProvider === TIKTOK_PROVIDERS.INDOFINITY;
+          if (global.TikTokProviderManager) {
+            await global.TikTokProviderManager.setProvider(cleanProvider, { saveConfig: false });
+          }
+        }
+
+        this.ensureConfigShape(cfg);
+        this.writeJSON(this.configPath, cfg);
+        this.emitUpdate("config", { source: "tiktok-provider-config", config: cfg });
+
+        return res.json({
+          status: "success",
+          data: global.TikTokProviderManager ? global.TikTokProviderManager.getStatus() : null,
+        });
+      } catch (err) {
+        return res.status(500).json({ status: "error", message: err.message });
+      }
+    });
+
+    router.post("/tiktok-provider/retry-signer", async (_req, res) => {
+      try {
+        const data = global.TikTokProviderManager
+          ? await global.TikTokProviderManager.retryPrimarySigner()
+          : null;
+        return res.json({ status: "success", data });
       } catch (err) {
         return res.status(500).json({ status: "error", message: err.message });
       }
@@ -3412,6 +3514,40 @@ export class LocalConfigHandler {
 
       if (req.body["enable-indofinity"] != undefined) {
         tiktok.TiktokUseIndofinity = req.body["enable-indofinity"] === "true";
+      }
+
+      if (req.body["tiktok-provider"] != undefined) {
+        const cleanProvider =
+          String(req.body["tiktok-provider"]).toLowerCase() === "indofinity"
+            ? TIKTOK_PROVIDERS.INDOFINITY
+            : TIKTOK_PROVIDERS.CUSTOM_BETA;
+        tiktok.Provider = cleanProvider;
+        if (!config.General) config.General = {};
+        config.General.TiktokProvider = cleanProvider;
+        tiktok.TiktokUseIndofinity = cleanProvider === TIKTOK_PROVIDERS.INDOFINITY;
+        if (global.TikTokProviderManager) {
+          global.TikTokProviderManager.setProvider(cleanProvider, { saveConfig: false }).catch((e) =>
+            console.warn("[LocalConfig] Provider switch warning:", e.message)
+          );
+        }
+      }
+
+      if (req.body["signing-server"] != undefined) {
+        const srv = String(req.body["signing-server"]).trim();
+        if (SIGNING_SERVERS[srv] && SIGNING_SERVERS[srv].status === "active") {
+          tiktok.SigningServer = srv;
+          if (global.TikTokProviderManager) {
+            global.TikTokProviderManager.setSigningServer(srv, { saveConfig: false });
+          }
+        }
+      }
+
+      if (req.body["auto-fallback-indofinity"] != undefined) {
+        const enabled = req.body["auto-fallback-indofinity"] === "true" || req.body["auto-fallback-indofinity"] === true;
+        tiktok.AutoFallbackIndofinity = enabled;
+        if (global.TikTokProviderManager) {
+          global.TikTokProviderManager.setAutoFallback(enabled, { saveConfig: false });
+        }
       }
 
       if (req.body["indofinity-api-token"] != undefined) {
@@ -5213,11 +5349,19 @@ export class LocalConfigHandler {
     }
 
     if (config.Tiktok.Provider === undefined) {
-      config.Tiktok.Provider = TIKTOK_PROVIDERS.INDOFINITY;
+      config.Tiktok.Provider = DEFAULT_PROVIDER;
       changed = true;
     }
     if (config.General.TiktokProvider === undefined) {
-      config.General.TiktokProvider = config.Tiktok.Provider || TIKTOK_PROVIDERS.INDOFINITY;
+      config.General.TiktokProvider = config.Tiktok.Provider || DEFAULT_PROVIDER;
+      changed = true;
+    }
+    if (config.Tiktok.SigningServer === undefined) {
+      config.Tiktok.SigningServer = DEFAULT_SIGNING_SERVER;
+      changed = true;
+    }
+    if (config.Tiktok.AutoFallbackIndofinity === undefined) {
+      config.Tiktok.AutoFallbackIndofinity = AUTO_FALLBACK_ENABLED_DEFAULT;
       changed = true;
     }
 
