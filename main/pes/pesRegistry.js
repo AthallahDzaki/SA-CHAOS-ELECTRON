@@ -1,75 +1,54 @@
 /**
- * SA CHAOS PES Series — Product & Effect Registry (Main Process / ESM)
- * Shared protocol ws://127.0.0.1:8765 across PES 6, PES 13, and PES 21.
+ * SA CHAOS PES Series — Dynamic Product & Effect Registry (Main Process / ESM)
+ * Product catalog entries are hydrated dynamically from the MySQL Products API
+ * read-through cache via hydratePesProductsFromCatalog(). Zero hardcoded product lists live here.
  */
 
-export const PES_PRODUCT_IDS = Object.freeze(["pes6", "pes13", "pes21"]);
+export const PES_PRODUCT_IDS = [];
+export const PES_PRODUCTS = {};
 
-export const PES_PRODUCTS = Object.freeze({
-  pes6: Object.freeze({
-    productId: "pes6",
-    saChaosKey: "SA-CHAOS-PES6",
-    name: "SA CHAOS PES 6",
-    shortName: "PES 6",
-    processName: "pes6.exe",
-    arch: "x86",
-    sidecarExe: "SA_CHAOS_PES6.exe",
-    sidecarPy: "PES6.py",
-    statusGame: "PES6",
-    playerIndexing: "1-based", // 1..11 = HOME, 12..22 = AWAY
-    badgeColor: "#16a34a",
-    icon: "fas fa-futbol",
-    description: "Pro Evolution Soccer 6 Chaos Mod (x86)",
-    capabilities: Object.freeze({
-      controlChaos: false,
-      fullRematch: false,
-      hasScoreboard: false,
-      hasAob: true,
-    }),
-  }),
-  pes13: Object.freeze({
-    productId: "pes13",
-    saChaosKey: "SA-CHAOS-PES13",
-    name: "SA CHAOS PES 13",
-    shortName: "PES 13",
-    processName: "pes2013.exe",
-    arch: "x86",
-    sidecarExe: "SA_CHAOS_PES13.exe",
-    sidecarPy: "PES_13.py",
-    statusGame: "PES13",
-    playerIndexing: "1-based", // 1..11 = HOME, 12..22 = AWAY
-    badgeColor: "#eab308",
-    icon: "fas fa-futbol",
-    description: "Pro Evolution Soccer 2013 Chaos Mod + Control Chaos (x86)",
-    capabilities: Object.freeze({
-      controlChaos: true,
-      fullRematch: false,
-      hasScoreboard: true,
-      hasAob: true,
-    }),
-  }),
-  pes21: Object.freeze({
-    productId: "pes21",
-    saChaosKey: "SA-CHAOS-PES21",
-    name: "SA CHAOS PES 21",
-    shortName: "PES 21",
-    processName: "PES2021.exe",
-    arch: "x64",
-    sidecarExe: "SA_CHAOS_PES21.exe",
-    sidecarPy: "PES21.py",
-    statusGame: "PES2021",
-    playerIndexing: "0-based", // 0..10 = HOME, 11..21 = AWAY
-    badgeColor: "#2563eb",
-    icon: "fas fa-futbol",
-    description: "eFootball PES 2021 Season Update Chaos Mod (x64)",
-    capabilities: Object.freeze({
-      controlChaos: false,
-      fullRematch: true,
-      hasScoreboard: false,
-      hasAob: false,
-    }),
-  }),
-});
+export function hydratePesProductsFromCatalog(products = []) {
+  if (!Array.isArray(products)) return;
+  const nextIds = [];
+  const nextMap = {};
+
+  for (const raw of products) {
+    const meta = raw?.metadata || raw?.metadata_json || {};
+    const category = String(raw?.category || "").toLowerCase();
+    const isPes = Boolean(meta?.isPes || category === "pes" || meta?.pesProductId);
+    if (!isPes) continue;
+
+    const pid =
+      String(meta.pesProductId || "")
+        .trim()
+        .toLowerCase() || normalizePesProductId(raw.product_key || raw.key);
+    if (!pid) continue;
+
+    nextIds.push(pid);
+    nextMap[pid] = {
+      productId: pid,
+      saChaosKey: raw.product_key || raw.key,
+      name: raw.title || raw.name || raw.product_key,
+      shortName: raw.short_name || raw.shortName || pid.toUpperCase(),
+      processName: raw.exe_name || raw.exeName || raw.exe || "",
+      arch: meta.arch || "x86",
+      sidecarExe: meta.sidecarExe || "",
+      sidecarPy: meta.sidecarPy || "",
+      statusGame: meta.statusGame || pid.toUpperCase(),
+      playerIndexing: meta.playerIndexing || "1-based",
+      badgeColor: raw.badge_color || raw.badgeColor || "#16a34a",
+      icon: raw.icon || "fas fa-futbol",
+      description: raw.description || "",
+      capabilities: meta.capabilities || {},
+    };
+  }
+
+  PES_PRODUCT_IDS.splice(0, PES_PRODUCT_IDS.length, ...nextIds);
+  for (const key of Object.keys(PES_PRODUCTS)) {
+    delete PES_PRODUCTS[key];
+  }
+  Object.assign(PES_PRODUCTS, nextMap);
+}
 
 export const PES_EFFECT_CATEGORIES = Object.freeze([
   { id: "referee", label: "Wasit & Kartu" },
@@ -79,15 +58,10 @@ export const PES_EFFECT_CATEGORIES = Object.freeze([
   { id: "ball_chaos", label: "Ball Chaos" },
   { id: "ball_gravity", label: "Ball Gravity" },
   { id: "visual_scale", label: "Visual Scale 3D" },
-  { id: "control_chaos", label: "Control Chaos (PES 13 Only)", pes13Only: true },
+  { id: "control_chaos", label: "Control Chaos", pes13Only: true },
   { id: "utility", label: "Utility & Timer" },
 ]);
 
-/**
- * Complete PES Effect Matrix.
- * `games` omitted or null => supported on all 3 (pes6, pes13, pes21).
- * `games: ["pes13"]` => PES 13 exclusive Control Chaos.
- */
 export const PES_EFFECTS = Object.freeze([
   // Wasit & Kartu
   { action: "foul", name: "Foul (Pelanggaran)", category: "referee", supportsSide: true, supportsTarget: true },
@@ -110,7 +84,7 @@ export const PES_EFFECTS = Object.freeze([
   { action: "sub_best_to_worst", name: "Ganti Pemain Terbaik → Terburuk", category: "goal_match", supportsSide: true },
   { action: "sub_worst_to_best", name: "Ganti Pemain Terburuk → Terbaik", category: "goal_match", supportsSide: true },
   { action: "end_match", name: "Akhiri Pertandingan", category: "goal_match" },
-  { action: "rematch", name: "Rematch (Penuh di PES 21)", category: "goal_match", note: "Penuh di PES 21" },
+  { action: "rematch", name: "Rematch", category: "goal_match" },
   { action: "reload_game", name: "Reload Game", category: "goal_match", isSystem: true },
 
   // Stamina
@@ -138,20 +112,20 @@ export const PES_EFFECTS = Object.freeze([
   { action: "referee_small", name: "Wasit Mini", category: "visual_scale", supportsDuration: true, defaultDuration: 20, supportsValue: true },
   { action: "referee_size_normal", name: "Ukuran Wasit Normal", category: "visual_scale" },
 
-  // Control Chaos — KHUSUS PES 13
-  { action: "shuffle_keys", name: "Acak Tombol (△ ○ × □ L1 R1 L2 R2)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 20, subGroup: "Input Remap" },
-  { action: "keys_normal", name: "Tombol Normal", category: "control_chaos", games: ["pes13"], subGroup: "Input Remap" },
-  { action: "mirror_movement", name: "Balik Arah Gerak 360° (Mirror)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 20, subGroup: "Input Remap" },
-  { action: "mirror_normal", name: "Arah Gerak Normal", category: "control_chaos", games: ["pes13"], subGroup: "Input Remap" },
-  { action: "controls_normal", name: "Reset Semua Kontrol", category: "control_chaos", games: ["pes13"], subGroup: "Input Remap" },
-  { action: "auto_sliding", name: "Auto Sliding (○, 10f)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
-  { action: "auto_shoot", name: "Auto Shoot (□, 12f)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
-  { action: "auto_pass", name: "Auto Pass (×, 8f)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
-  { action: "auto_through", name: "Auto Through (△, 10f)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
-  { action: "full_power_shoot", name: "Full Power Shoot (□ 100%)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
-  { action: "full_power_pass", name: "Full Power Pass (× 100%)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
-  { action: "full_power_upper_pass", name: "Full Power Upper Pass (○ 100%)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
-  { action: "full_power_through", name: "Full Power Through (△ 100%)", category: "control_chaos", games: ["pes13"], supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
+  // Control Chaos — capability-gated
+  { action: "shuffle_keys", name: "Acak Tombol (△ ○ × □ L1 R1 L2 R2)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 20, subGroup: "Input Remap" },
+  { action: "keys_normal", name: "Tombol Normal", category: "control_chaos", requiresCapability: "controlChaos", subGroup: "Input Remap" },
+  { action: "mirror_movement", name: "Balik Arah Gerak 360° (Mirror)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 20, subGroup: "Input Remap" },
+  { action: "mirror_normal", name: "Arah Gerak Normal", category: "control_chaos", requiresCapability: "controlChaos", subGroup: "Input Remap" },
+  { action: "controls_normal", name: "Reset Semua Kontrol", category: "control_chaos", requiresCapability: "controlChaos", subGroup: "Input Remap" },
+  { action: "auto_sliding", name: "Auto Sliding (○, 10f)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
+  { action: "auto_shoot", name: "Auto Shoot (□, 12f)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
+  { action: "auto_pass", name: "Auto Pass (×, 8f)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
+  { action: "auto_through", name: "Auto Through (△, 10f)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Auto Action" },
+  { action: "full_power_shoot", name: "Full Power Shoot (□ 100%)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
+  { action: "full_power_pass", name: "Full Power Pass (× 100%)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
+  { action: "full_power_upper_pass", name: "Full Power Upper Pass (○ 100%)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
+  { action: "full_power_through", name: "Full Power Through (△ 100%)", category: "control_chaos", requiresCapability: "controlChaos", supportsDuration: true, defaultDuration: 10, subGroup: "Full Power" },
 
   // Utility & Timer
   { action: "random", name: "Random Chaos Effect", category: "utility" },
@@ -159,30 +133,23 @@ export const PES_EFFECTS = Object.freeze([
   { action: "clear_timers", name: "Hapus Semua Timer", category: "utility", isSystem: true },
 ]);
 
-const PES_PRODUCT_ALIASES = Object.freeze({
-  pes6: "pes6",
-  pes06: "pes6",
-  pes_6: "pes6",
-  "pes-6": "pes6",
-  "sa-chaos-pes6": "pes6",
-  pes13: "pes13",
-  pes2013: "pes13",
-  pes_13: "pes13",
-  "pes-13": "pes13",
-  "sa-chaos-pes13": "pes13",
-  pes21: "pes21",
-  pes2021: "pes21",
-  pes_21: "pes21",
-  "pes-21": "pes21",
-  "sa-chaos-pes21": "pes21",
-});
-
 export function normalizePesProductId(raw) {
   const cleaned = String(raw || "")
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, "");
-  return PES_PRODUCT_ALIASES[cleaned] || "";
+    .replace(/[\s_-]+/g, "");
+  if (!cleaned) return "";
+
+  for (const [pid, meta] of Object.entries(PES_PRODUCTS)) {
+    const keyNorm = String(meta?.saChaosKey || "").toLowerCase().replace(/[\s_-]+/g, "");
+    if (cleaned === pid || cleaned === keyNorm) return pid;
+  }
+
+  const match = cleaned.match(/^(?:sachaos)?pes(?:20|0)?(\d{1,2})$/);
+  if (match) {
+    return `pes${Number(match[1])}`;
+  }
+  return "";
 }
 
 export function isPesProduct(raw) {
@@ -191,7 +158,7 @@ export function isPesProduct(raw) {
 
 export function getPesProductMeta(raw) {
   const id = normalizePesProductId(raw);
-  return id ? PES_PRODUCTS[id] : null;
+  return id ? PES_PRODUCTS[id] || null : null;
 }
 
 export function isActionAllowedForProduct(productId, action) {
@@ -199,15 +166,15 @@ export function isActionAllowedForProduct(productId, action) {
   const normAction = String(action || "").trim().toLowerCase();
   if (!normProd || !normAction) return false;
 
-  // Protocol control actions always allowed for valid PES product
   if (["status", "cancel_timer", "clear_timers", "set_game_path", "reload_game"].includes(normAction)) {
     return true;
   }
 
   const def = PES_EFFECTS.find((e) => e.action === normAction);
   if (!def) return false;
-  if (Array.isArray(def.games) && def.games.length > 0) {
-    return def.games.includes(normProd);
+  if (def.requiresCapability) {
+    const meta = PES_PRODUCTS[normProd];
+    return Boolean(meta?.capabilities?.[def.requiresCapability]);
   }
   return true;
 }
@@ -215,19 +182,16 @@ export function isActionAllowedForProduct(productId, action) {
 export function getEffectsForPesProduct(productId, { includeSystem = true } = {}) {
   const normProd = normalizePesProductId(productId);
   if (!normProd) return [];
+  const meta = PES_PRODUCTS[normProd];
   return PES_EFFECTS.filter((eff) => {
     if (!includeSystem && eff.isSystem) return false;
-    if (Array.isArray(eff.games) && eff.games.length > 0) {
-      return eff.games.includes(normProd);
+    if (eff.requiresCapability) {
+      return Boolean(meta?.capabilities?.[eff.requiresCapability]);
     }
     return true;
   });
 }
 
-/**
- * Converts PES product effects into SA-CHAOS standard effects.json format
- * so Gift Config, Donation Config, Goal Config, and Spinwheel Config work natively.
- */
 export function buildSaChaosEffectListForPes(productId) {
   const normProd = normalizePesProductId(productId);
   if (!normProd) return [];
@@ -249,23 +213,21 @@ export function buildSaChaosEffectListForPes(productId) {
   }));
 }
 
-/**
- * Formats player index according to game indexing convention:
- * - PES2021: 0-based (0..10 = HOME, 11..21 = AWAY)
- * - PES6 & PES13: 1-based (1..11 = HOME, 12..22 = AWAY)
- */
 export function formatPesPlayerIndex(statusGame, idx) {
   if (idx === null || idx === undefined || Number.isNaN(Number(idx)) || Number(idx) < 0) {
     return { raw: idx, team: null, slot: null, label: "-" };
   }
   const n = Number(idx);
   const gameNorm = String(statusGame || "").toUpperCase();
-  if (gameNorm === "PES2021" || gameNorm === "PES21") {
+  const matchedMeta = Object.values(PES_PRODUCTS).find(
+    (p) => String(p.statusGame || "").toUpperCase() === gameNorm || String(p.productId || "").toUpperCase() === gameNorm
+  );
+  const isZeroBased = matchedMeta ? matchedMeta.playerIndexing === "0-based" : gameNorm.endsWith("21");
+  if (isZeroBased) {
     if (n >= 0 && n <= 10) return { raw: n, team: "HOME", slot: n + 1, label: `HOME #${n + 1} (idx ${n})` };
     if (n >= 11 && n <= 21) return { raw: n, team: "AWAY", slot: n - 10, label: `AWAY #${n - 10} (idx ${n})` };
     return { raw: n, team: null, slot: null, label: `idx ${n}` };
   }
-  // PES6 & PES13: 1-based
   if (n >= 1 && n <= 11) return { raw: n, team: "HOME", slot: n, label: `HOME #${n}` };
   if (n >= 12 && n <= 22) return { raw: n, team: "AWAY", slot: n - 11, label: `AWAY #${n - 11}` };
   return { raw: n, team: null, slot: null, label: `#${n}` };

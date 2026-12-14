@@ -32,6 +32,33 @@ test('Multi-Product Configuration & Gift Preservation Tests', async (t) => {
   handler.spinwheelPath = path.resolve(tempDir, 'spinwheel-effects.json');
   handler.saweriaPath = path.resolve(tempDir, 'saweria.json');
   handler.voteConfigPath = path.resolve(tempDir, 'vote-config.json');
+  handler.productsCachePath = path.resolve(tempDir, 'products.cache.json');
+
+  // Hydrate catalog from API payload (Single Source of Truth)
+  handler.syncProductCatalog([
+    {
+      product_key: 'SA-CHAOS-DE',
+      title: 'GTA San Andreas: Definitive Edition',
+      short_name: 'SA-DE',
+      category: 'gta-trilogy',
+      exe_name: 'SanAndreas.exe',
+      badge_color: '#3B82F6',
+      icon: 'fas fa-car',
+      effect_list_url: 'https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/definitive-edition/effects.json',
+      metadata: { aliases: ['DE', 'SA', 'SA-DE', 'SA-CHAOS-DE'] },
+    },
+    {
+      product_key: 'SA-CHAOS-VICECITY',
+      title: 'GTA Vice City: Definitive Edition',
+      short_name: 'VC-DE',
+      category: 'gta-trilogy',
+      exe_name: 'ViceCity.exe',
+      badge_color: '#EC4899',
+      icon: 'fas fa-cocktail',
+      effect_list_url: 'https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/vicecity/effects.json',
+      metadata: { aliases: ['VC', 'VC-DE', 'VICE', 'VICECITY', 'SA-CHAOS-VICECITY'] },
+    },
+  ]);
 
   // Initialize config
   handler.writeJSON(handler.configPath, {
@@ -262,5 +289,22 @@ test('Multi-Product Configuration & Gift Preservation Tests', async (t) => {
     // Can switch to SA-DE without force
     await handler.switchProduct('SA-CHAOS-DE');
     assert.equal(handler.getProductCode(), 'SA-CHAOS-DE');
+  });
+
+  await t.test('11. Dynamic product added via API metadata works with zero code changes', async () => {
+    const dynMeta = {
+      product_key: 'SA-CHAOS-BULLY',
+      title: 'Bully Scholarship Chaos',
+      short_name: 'Bully',
+      category: 'rockstar',
+      exe_name: 'Bully.exe',
+      badge_color: '#F59E0B',
+      icon: 'fas fa-school',
+      effect_list_url: 'https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/bully/effects.json',
+      metadata: { aliases: ['BULLY'] },
+    };
+    const res = await handler.switchProduct('SA-CHAOS-BULLY', { metadata: dynMeta });
+    assert.equal(res.status, 'success');
+    assert.equal(handler.getProductCode(), 'SA-CHAOS-BULLY');
   });
 });

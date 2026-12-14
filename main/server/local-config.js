@@ -47,57 +47,120 @@ import {
   isPesProduct,
   buildSaChaosEffectListForPes,
   getRegistrySnapshot,
+  hydratePesProductsFromCatalog,
 } from "../pes/pesRegistry.js";
 import { pesLicenseService } from "../pes/pesLicenseService.js";
 import { pesEngineService } from "../pes/pesEngineService.js";
 
-export const PRODUCT_KEYS = Object.freeze({
-  DE: "SA-CHAOS-DE",
-  CLASSIC: "SA-CHAOS-CLASSIC",
-  SONIC: "SA-CHAOS-SONIC",
-  MOUNTAIN: "SA-CHAOS-MOUNTAIN",
-  VICECITY: "SA-CHAOS-VICECITY",
-  PES6: "SA-CHAOS-PES6",
-  PES13: "SA-CHAOS-PES13",
-  PES21: "SA-CHAOS-PES21",
-  UNKNOWN: "UNKNOWN",
+const UNKNOWN_PRODUCT_KEY = "UNKNOWN";
+const dynamicKeyStore = { UNKNOWN: UNKNOWN_PRODUCT_KEY };
+export const PRODUCT_KEYS = new Proxy(dynamicKeyStore, {
+  get(target, prop) {
+    if (typeof prop !== "string") return target[prop];
+    if (prop in target) return target[prop];
+    if (prop === "__esModule" || prop === "then" || prop === "toJSON") return undefined;
+    const upper = prop.toUpperCase().replace(/_/g, "-");
+    if (upper === UNKNOWN_PRODUCT_KEY) return UNKNOWN_PRODUCT_KEY;
+    return upper.startsWith("SA-CHAOS-") ? upper : `SA-CHAOS-${upper}`;
+  },
 });
 
-const PRODUCT_EFFECT_JSON_URL = Object.freeze({
-  [PRODUCT_KEYS.DE]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/definitive-edition/effects.json",
-  [PRODUCT_KEYS.CLASSIC]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/classic/effects.json",
-  [PRODUCT_KEYS.SONIC]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/sonic/effects.json",
-  [PRODUCT_KEYS.MOUNTAIN]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/mountain/effects.json",
-  [PRODUCT_KEYS.VICECITY]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/vicecity/effects.json",
-  [PRODUCT_KEYS.PES6]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes6/effects.json",
-  [PRODUCT_KEYS.PES13]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes13/effects.json",
-  [PRODUCT_KEYS.PES21]:
-    "https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/pes21/effects.json",
-});
+// Read-through catalog cache synced exclusively from the Server API (/api/products)
+const dynamicProductMap = new Map();
+const dynamicAliasMap = new Map();
+let dynamicCatalogMeta = {
+  fetched_at: null,
+  etag: null,
+  source: "uninitialized",
+};
+
+function normalizeCatalogItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const key = String(raw.product_key || raw.key || "").trim().toUpperCase();
+  if (!key || key === UNKNOWN_PRODUCT_KEY) return null;
+  const metadata = raw.metadata || raw.metadata_json || {};
+  return {
+    id: raw.id ?? null,
+    key,
+    product_key: key,
+    name: raw.title || raw.name || key,
+    title: raw.title || raw.name || key,
+    shortName: raw.short_name || raw.shortName || key.replace(/^SA-CHAOS-/, ""),
+    short_name: raw.short_name || raw.shortName || key.replace(/^SA-CHAOS-/, ""),
+    category: raw.category || "general",
+    exe: raw.exe_name || raw.exeName || raw.exe || "",
+    exe_name: raw.exe_name || raw.exeName || raw.exe || "",
+    badgeColor: raw.badge_color || raw.badgeColor || "#7C5CFF",
+    badge_color: raw.badge_color || raw.badgeColor || "#7C5CFF",
+    icon: raw.icon || "fas fa-gamepad",
+    description: raw.description || "",
+    effect_list_url: raw.effect_list_url || raw.effectListUrl || "",
+    is_active: raw.is_active !== false,
+    sort_order: Number(raw.sort_order ?? raw.sortOrder ?? 0),
+    isPes: Boolean(metadata.isPes || String(raw.category || "").toLowerCase() === "pes"),
+    pesProductId: metadata.pesProductId || undefined,
+    metadata,
+  };
+}
+
+export function hydrateDynamicProductCatalog(products = [], meta = {}) {
+  const list = (Array.isArray(products) ? products : [])
+    .map(normalizeCatalogItem)
+    .filter(Boolean)
+    .sort((a, b) => a.sort_order - b.sort_order);
+
+  dynamicProductMap.clear();
+  dynamicAliasMap.clear();
+
+  for (const item of list) {
+    dynamicProductMap.set(item.product_key, item);
+    const suffix = item.product_key.replace(/^SA-CHAOS-/, "");
+    dynamicKeyStore[suffix] = item.product_key;
+
+    dynamicAliasMap.set(item.product_key.toUpperCase(), item.product_key);
+    dynamicAliasMap.set(suffix.toUpperCase(), item.product_key);
+    if (item.short_name) {
+      dynamicAliasMap.set(item.short_name.toUpperCase().replace(/\s+/g, "-"), item.product_key);
+    }
+    const aliases = Array.isArray(item.metadata?.aliases) ? item.metadata.aliases : [];
+    for (const alias of aliases) {
+      dynamicAliasMap.set(String(alias).trim().toUpperCase().replace(/_/g, "-"), item.product_key);
+    }
+  }
+
+  hydratePesProductsFromCatalog(list);
+  dynamicCatalogMeta = {
+    fetched_at: meta.fetched_at || meta.fetchedAt || new Date().toISOString(),
+    etag: meta.etag || null,
+    source: meta.source || "api",
+  };
+
+  return list;
+}
+
+export function upsertDynamicProductMetadata(rawProduct) {
+  const item = normalizeCatalogItem(rawProduct);
+  if (!item) return null;
+  dynamicProductMap.set(item.product_key, item);
+  const suffix = item.product_key.replace(/^SA-CHAOS-/, "");
+  dynamicKeyStore[suffix] = item.product_key;
+  dynamicAliasMap.set(item.product_key.toUpperCase(), item.product_key);
+  dynamicAliasMap.set(suffix.toUpperCase(), item.product_key);
+  if (item.short_name) {
+    dynamicAliasMap.set(item.short_name.toUpperCase().replace(/\s+/g, "-"), item.product_key);
+  }
+  const aliases = Array.isArray(item.metadata?.aliases) ? item.metadata.aliases : [];
+  for (const alias of aliases) {
+    dynamicAliasMap.set(String(alias).trim().toUpperCase().replace(/_/g, "-"), item.product_key);
+  }
+  hydratePesProductsFromCatalog(Array.from(dynamicProductMap.values()));
+  return item;
+}
 
 function resolveProductEffectUrl(productKey) {
   const normalizedKey = normalizeProductKey(productKey);
-  if (PRODUCT_EFFECT_JSON_URL[normalizedKey]) {
-    return PRODUCT_EFFECT_JSON_URL[normalizedKey];
-  }
-  if (PRODUCT_EFFECT_JSON_URL[productKey]) {
-    return PRODUCT_EFFECT_JSON_URL[productKey];
-  }
-  if (!normalizedKey || normalizedKey === PRODUCT_KEYS.UNKNOWN) {
-    return "";
-  }
-  const branchCandidate = String(normalizedKey)
-    .toLowerCase()
-    .replace(/^sa-chaos-/, "")
-    .replace(/[^a-z0-9_\-\.\/]/g, "-");
-  return `https://raw.githubusercontent.com/AthallahDzaki/SA-CHAOS-EFFECT-LIST/refs/heads/${branchCandidate}/effects.json`;
+  const item = dynamicProductMap.get(normalizedKey) || dynamicProductMap.get(productKey);
+  return item?.effect_list_url || "";
 }
 
 const DEFAULT_COMBO_CONFIG = Object.freeze({
@@ -121,30 +184,24 @@ export function detectProductFromGamePath(rawPath) {
   const lower = trimmed.toLowerCase();
   const cleanPath = trimmed.replace(/\\[^\\]+\.exe$/i, "");
 
-  let product = PRODUCT_KEYS.UNKNOWN;
-  if (lower.endsWith("pes2021.exe") || (cleanPath && existsSync(path.join(cleanPath, "PES2021.exe")))) {
-    product = PRODUCT_KEYS.PES21;
-  } else if (lower.endsWith("pes2013.exe") || (cleanPath && existsSync(path.join(cleanPath, "pes2013.exe")))) {
-    product = PRODUCT_KEYS.PES13;
-  } else if (lower.endsWith("pes6.exe") || (cleanPath && existsSync(path.join(cleanPath, "pes6.exe")))) {
-    product = PRODUCT_KEYS.PES6;
-  } else if (
-    lower.endsWith("vicecity.exe") ||
-    lower.endsWith("gta-vc.exe") ||
-    lower.endsWith("gta_vc.exe") ||
-    (cleanPath && existsSync(path.join(cleanPath, "ViceCity.exe")))
-  ) {
-    product = PRODUCT_KEYS.VICECITY;
-  } else if (
-    lower.endsWith("sanandreas.exe") ||
-    (cleanPath && existsSync(path.join(cleanPath, "SanAndreas.exe")))
-  ) {
-    product = PRODUCT_KEYS.DE;
-  } else if (
-    lower.endsWith("gta_sa.exe") ||
-    (cleanPath && existsSync(path.join(cleanPath, "gta_sa.exe")))
-  ) {
-    product = PRODUCT_KEYS.CLASSIC;
+  let product = UNKNOWN_PRODUCT_KEY;
+  for (const item of dynamicProductMap.values()) {
+    const exeCandidates = [
+      item.exe_name,
+      ...(Array.isArray(item.metadata?.exeAliases) ? item.metadata.exeAliases : []),
+    ]
+      .map((e) => String(e || "").trim())
+      .filter(Boolean);
+
+    const matched = exeCandidates.some((exe) => {
+      const exeLower = exe.toLowerCase();
+      return lower.endsWith(exeLower) || (cleanPath && existsSync(path.join(cleanPath, exe)));
+    });
+
+    if (matched) {
+      product = item.product_key;
+      break;
+    }
   }
 
   return {
@@ -155,57 +212,36 @@ export function detectProductFromGamePath(rawPath) {
 }
 
 export function normalizeProductKey(rawValue) {
-  let value = String(rawValue || "")
+  const value = String(rawValue || "")
     .trim()
     .toUpperCase()
     .replace(/_/g, "-");
 
-  if (!value) {
-    return PRODUCT_KEYS.UNKNOWN;
+  if (!value || value === UNKNOWN_PRODUCT_KEY) {
+    return UNKNOWN_PRODUCT_KEY;
   }
 
   if (value.includes("MULTI") || value.includes("ALL")) {
     return "ALL";
   }
 
-  if (value.includes("PES21") || value.includes("PES2021") || value.includes("PES-21")) {
-    return PRODUCT_KEYS.PES21;
+  if (dynamicAliasMap.has(value)) {
+    return dynamicAliasMap.get(value);
   }
 
-  if (value.includes("PES13") || value.includes("PES2013") || value.includes("PES-13")) {
-    return PRODUCT_KEYS.PES13;
+  if (value.startsWith("SA-CHAOS-")) {
+    return value;
   }
 
-  if (value.includes("PES6") || value.includes("PES06") || value.includes("PES-6")) {
-    return PRODUCT_KEYS.PES6;
+  if (value.length >= 2) {
+    const prefixed = `SA-CHAOS-${value}`;
+    if (dynamicAliasMap.has(prefixed)) {
+      return dynamicAliasMap.get(prefixed);
+    }
+    return prefixed;
   }
 
-  if (value.includes("VICE") || value.includes("VC")) {
-    return PRODUCT_KEYS.VICECITY;
-  }
-
-  if (value.includes("SONIC")) {
-    return PRODUCT_KEYS.SONIC;
-  }
-
-  if (value.includes("CLASSIC")) {
-    return PRODUCT_KEYS.CLASSIC;
-  }
-
-  if (value.includes("DE") || value.includes("SAN ANDREAS") || value.includes("SA")) {
-    return PRODUCT_KEYS.DE;
-  }
-
-  if (value.includes("MOUNTAIN")) {
-    return PRODUCT_KEYS.MOUNTAIN;
-  }
-
-  // Dynamic product detection (e.g. SA-CHAOS-NEWPRODUCT, etc.)
-  if (value.startsWith("SA-CHAOS-") || value.length >= 3) {
-    return value.startsWith("SA-CHAOS-") ? value : `SA-CHAOS-${value}`;
-  }
-
-  return PRODUCT_KEYS.UNKNOWN;
+  return UNKNOWN_PRODUCT_KEY;
 }
 
 function ensureNumber(value, fallbackValue) {
@@ -670,6 +706,8 @@ export class LocalConfigHandler {
     this.saweriaPath = path.resolve(this.rootPath, "saweria.json");
     this.voteConfigPath = path.resolve(this.rootPath, "vote-config.json");
     this.excludedEffectsPath = path.resolve(this.rootPath, "excluded-effects.json");
+    this.productsCachePath = path.resolve(this.rootPath, "products.cache.json");
+    this.loadProductCatalogCache();
 
     this.syncTimer = null;
     this.eventClients = new Set();
@@ -1100,9 +1138,13 @@ export class LocalConfigHandler {
     });
 
     router.get("/product", (req, res) => {
+      const code = this.getProductCode();
+      const meta = dynamicProductMap.get(code) || null;
       res.json({
-        product: this.getProductCode(),
-        licensedProduct: this.licensedProduct || this.getProductCode(),
+        product: code,
+        effectListUrl: meta?.effect_list_url || "",
+        metadata: meta,
+        licensedProduct: this.licensedProduct || code,
         licensedEdition: this.licensedEdition || null,
         licensedVersion: this.licensedVersion || null,
         isLicenseLocked: this.isLicenseLocked(),
@@ -1110,10 +1152,14 @@ export class LocalConfigHandler {
     });
 
     router.get("/get-product", (req, res) => {
+      const code = this.getProductCode();
+      const meta = dynamicProductMap.get(code) || null;
       res.json({
         status: "success",
-        product: this.getProductCode(),
-        licensedProduct: this.licensedProduct || this.getProductCode(),
+        product: code,
+        effectListUrl: meta?.effect_list_url || "",
+        metadata: meta,
+        licensedProduct: this.licensedProduct || code,
         licensedEdition: this.licensedEdition || null,
         licensedVersion: this.licensedVersion || null,
         isLicenseLocked: this.isLicenseLocked(),
@@ -1121,6 +1167,12 @@ export class LocalConfigHandler {
     });
 
     router.get("/products", (req, res) => {
+      const products = Array.from(dynamicProductMap.values()).map((item) => ({
+        ...item,
+        ...(item.isPes && item.pesProductId
+          ? { licensed: pesLicenseService.isProductVerified(item.pesProductId) }
+          : {}),
+      }));
       res.json({
         status: "success",
         activeProduct: this.getProductCode(),
@@ -1128,73 +1180,31 @@ export class LocalConfigHandler {
         licensedEdition: this.licensedEdition || null,
         licensedVersion: this.licensedVersion || null,
         isLicenseLocked: this.isLicenseLocked(),
-        products: [
-          {
-            key: PRODUCT_KEYS.DE,
-            name: "GTA San Andreas: Definitive Edition",
-            shortName: "SA-DE",
-            exe: "SanAndreas.exe",
-            badgeColor: "#3b82f6",
-            icon: "fas fa-car",
-            description: "GTA Trilogy - The Definitive Edition (San Andreas)",
-          },
-          {
-            key: PRODUCT_KEYS.VICECITY,
-            name: "GTA Vice City: Definitive Edition",
-            shortName: "VC-DE",
-            exe: "ViceCity.exe",
-            badgeColor: "#ec4899",
-            icon: "fas fa-cocktail",
-            description: "GTA Trilogy - The Definitive Edition (Vice City)",
-          },
-          {
-            key: PRODUCT_KEYS.CLASSIC,
-            name: "GTA San Andreas (Classic)",
-            shortName: "SA Classic",
-            exe: "gta_sa.exe",
-            badgeColor: "#10b981",
-            icon: "fas fa-gamepad",
-            description: "Original GTA San Andreas v1.0 US",
-          },
-          {
-            key: PRODUCT_KEYS.PES6,
-            pesProductId: "pes6",
-            name: PES_PRODUCTS.pes6.name,
-            shortName: PES_PRODUCTS.pes6.shortName,
-            exe: PES_PRODUCTS.pes6.processName,
-            badgeColor: PES_PRODUCTS.pes6.badgeColor,
-            icon: PES_PRODUCTS.pes6.icon,
-            description: PES_PRODUCTS.pes6.description,
-            isPes: true,
-            licensed: pesLicenseService.isProductVerified("pes6"),
-          },
-          {
-            key: PRODUCT_KEYS.PES13,
-            pesProductId: "pes13",
-            name: PES_PRODUCTS.pes13.name,
-            shortName: PES_PRODUCTS.pes13.shortName,
-            exe: PES_PRODUCTS.pes13.processName,
-            badgeColor: PES_PRODUCTS.pes13.badgeColor,
-            icon: PES_PRODUCTS.pes13.icon,
-            description: PES_PRODUCTS.pes13.description,
-            isPes: true,
-            licensed: pesLicenseService.isProductVerified("pes13"),
-          },
-          {
-            key: PRODUCT_KEYS.PES21,
-            pesProductId: "pes21",
-            name: PES_PRODUCTS.pes21.name,
-            shortName: PES_PRODUCTS.pes21.shortName,
-            exe: PES_PRODUCTS.pes21.processName,
-            badgeColor: PES_PRODUCTS.pes21.badgeColor,
-            icon: PES_PRODUCTS.pes21.icon,
-            description: PES_PRODUCTS.pes21.description,
-            isPes: true,
-            licensed: pesLicenseService.isProductVerified("pes21"),
-          },
-        ],
+        fetched_at: dynamicCatalogMeta.fetched_at,
+        etag: dynamicCatalogMeta.etag,
+        source: dynamicCatalogMeta.source,
+        products,
         pesLicense: pesLicenseService.getState(),
       });
+    });
+
+    router.post("/products/sync", (req, res) => {
+      try {
+        const list = Array.isArray(req.body?.products) ? req.body.products : [];
+        const synced = this.syncProductCatalog(list, {
+          fetched_at: req.body?.fetched_at || new Date().toISOString(),
+          etag: req.body?.etag || null,
+          source: "api_sync",
+        });
+        return res.json({
+          status: "success",
+          count: synced.length,
+          fetched_at: dynamicCatalogMeta.fetched_at,
+          etag: dynamicCatalogMeta.etag,
+        });
+      } catch (err) {
+        return res.status(400).json({ status: "error", message: err.message });
+      }
     });
 
     // ================= SA CHAOS PES SERIES REST ROUTES =================
@@ -1290,7 +1300,8 @@ export class LocalConfigHandler {
           return res.status(400).json({ status: "error", message: "Parameter 'product' diperlukan" });
         }
         let force = Boolean(req.body?.force);
-        let result = await this.switchProduct(target, { force });
+        let metadata = req.body?.metadata || null;
+        let result = await this.switchProduct(target, { force, metadata });
         return res.json(result);
       } catch (err) {
         const isForbidden = this.isLicenseLocked() && !req.body?.force;
@@ -1310,7 +1321,8 @@ export class LocalConfigHandler {
           return res.status(400).json({ status: "error", message: "Parameter 'product' diperlukan" });
         }
         let force = Boolean(req.body?.force);
-        let result = await this.switchProduct(target, { force });
+        let metadata = req.body?.metadata || null;
+        let result = await this.switchProduct(target, { force, metadata });
         return res.json(result);
       } catch (err) {
         const isForbidden = this.isLicenseLocked() && !req.body?.force;
@@ -4808,14 +4820,42 @@ export class LocalConfigHandler {
     this.writeJSON(this.getProductExcludedEffectsPath(targetKey), list);
   }
 
-  async switchProduct(newProductRaw, { force = false } = {}) {
+  loadProductCatalogCache() {
+    try {
+      const cached = this.readJSON(this.productsCachePath, null);
+      if (cached && Array.isArray(cached.products) && cached.products.length > 0) {
+        hydrateDynamicProductCatalog(cached.products, {
+          fetched_at: cached.fetched_at || null,
+          etag: cached.etag || null,
+          source: "disk_cache",
+        });
+      }
+    } catch {
+      // ignore missing/corrupt cache
+    }
+  }
+
+  syncProductCatalog(products = [], meta = {}) {
+    const hydrated = hydrateDynamicProductCatalog(products, meta);
+    this.writeJSON(this.productsCachePath, {
+      products: hydrated,
+      fetched_at: dynamicCatalogMeta.fetched_at,
+      etag: dynamicCatalogMeta.etag,
+    });
+    return hydrated;
+  }
+
+  async switchProduct(newProductRaw, { force = false, metadata = null } = {}) {
+    if (metadata && typeof metadata === "object") {
+      upsertDynamicProductMetadata({ ...metadata, product_key: metadata.product_key || metadata.key || newProductRaw });
+    }
     const newProduct = normalizeProductKey(newProductRaw);
     if (newProduct === PRODUCT_KEYS.UNKNOWN) {
       throw new Error(`Produk tidak dikenal: ${newProductRaw}`);
     }
 
     const targetPesId = normalizePesProductId(newProduct);
-    if (targetPesId) {
+    if (targetPesId && PES_PRODUCTS[targetPesId]) {
       // Enforce PES RSA-verified entitlement before switching to a PES product
       if (!pesLicenseService.isProductVerified(targetPesId)) {
         throw new Error(
@@ -4927,10 +4967,12 @@ export class LocalConfigHandler {
       if (pesEngineService.activeProduct) {
         pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 500 }).catch(() => {});
       }
-      try {
-        await this.syncEffectsFromGithub("product-switch");
-      } catch (err) {
-        console.warn(`[LocalConfig] Product switch effect sync warning: ${err.message}`);
+      if (this.enableGithubSync) {
+        try {
+          await this.syncEffectsFromGithub("product-switch");
+        } catch (err) {
+          console.warn(`[LocalConfig] Product switch effect sync warning: ${err.message}`);
+        }
       }
     }
 
