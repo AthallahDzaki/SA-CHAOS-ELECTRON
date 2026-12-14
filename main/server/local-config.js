@@ -2678,6 +2678,13 @@ export class LocalConfigHandler {
           });
         }
         
+        global.legacyV1TokenSession = {
+          validated: true,
+          owner: owner || null,
+          expiredAt: expiredAt || null,
+          validatedAt: new Date().toISOString(),
+        };
+
         return res.json({
           status: "success",
           message: "Token is valid.",

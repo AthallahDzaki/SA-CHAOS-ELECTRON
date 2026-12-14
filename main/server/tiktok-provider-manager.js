@@ -137,6 +137,34 @@ export class TikTokProviderManager {
 
   async enforceConnectTicket(targetUsername, connector = "custom_beta") {
     const auth = global.saChaosAuthSession || {};
+    const legacyV1 = global.legacyV1TokenSession || null;
+
+    // Legacy V1 mode: user validated a V1 token via /config/validate-token and is not signed into V2 Auth.
+    // Still enforce legacy token owner match when present, without requiring a V2 JWT connect-ticket.
+    if (legacyV1?.validated && !auth.accessToken && !auth.user) {
+      if (legacyV1.owner) {
+        const cleanOwner = String(legacyV1.owner).trim().toLowerCase().replace(/^@+/, "");
+        const cleanTarget = String(targetUsername || "").trim().toLowerCase().replace(/^@+/, "");
+        if (cleanOwner && cleanTarget && cleanOwner !== cleanTarget) {
+          const mismatch = {
+            allowed: false,
+            code: "TIKTOK_MISMATCH",
+            message: `Target @${cleanTarget} tidak sesuai dengan pemilik token V1 (@${cleanOwner}).`,
+          };
+          this.lastConnectBlockError = {
+            ...mismatch,
+            target: targetUsername,
+            connector,
+            at: new Date().toISOString(),
+          };
+          this._emitStatusUpdate();
+          return mismatch;
+        }
+      }
+      this.lastConnectBlockError = null;
+      return { allowed: true, code: "OK_LEGACY_V1", target: targetUsername };
+    }
+
     const result = await this.connectTicketEnforcer({
       target: targetUsername,
       connector,

@@ -663,3 +663,41 @@ test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind v
     if (fs.existsSync(testStoragePath)) fs.unlinkSync(testStoragePath);
   } catch {}
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite J: Legacy V1 Token Mode vs V2 Connect-Ticket Enforcement
+// ─────────────────────────────────────────────────────────────────────────────
+test("J. Legacy V1 Token Mode: validated V1 token works without V2 JWT while preserving owner check, V2 session always enforces connect-ticket", async () => {
+  let v2TicketCalls = 0;
+  const manager = new TikTokProviderManager({
+    connectTicketEnforcer: async () => {
+      v2TicketCalls++;
+      return { allowed: false, code: "TIKTOK_NOT_BOUND", message: "V2 ticket required" };
+    },
+  });
+
+  // 1. Legacy V1 token validated, no V2 auth session -> matching owner allowed
+  global.saChaosAuthSession = { user: null, accessToken: null, tiktok_username: null };
+  global.legacyV1TokenSession = { validated: true, owner: "v1_streamer" };
+  const okV1 = await manager.enforceConnectTicket("@v1_streamer", "indofinity");
+  assert.equal(okV1.allowed, true);
+  assert.equal(okV1.code, "OK_LEGACY_V1");
+  assert.equal(v2TicketCalls, 0);
+
+  // 2. Legacy V1 token validated -> mismatched owner blocked
+  const mismatchV1 = await manager.enforceConnectTicket("@other_user", "indofinity");
+  assert.equal(mismatchV1.allowed, false);
+  assert.equal(mismatchV1.code, "TIKTOK_MISMATCH");
+
+  // 3. When V2 auth session is active -> V2 connect-ticket MUST be enforced even if legacyV1TokenSession existed
+  global.saChaosAuthSession = { user: { id: 1, username: "v2_user" }, accessToken: "jwt-abc", tiktok_username: null };
+  const v2Blocked = await manager.enforceConnectTicket("@v1_streamer", "custom_beta");
+  assert.equal(v2Blocked.allowed, false);
+  assert.equal(v2Blocked.code, "TIKTOK_NOT_BOUND");
+  assert.equal(v2TicketCalls, 1);
+
+  // Cleanup globals
+  delete global.legacyV1TokenSession;
+  delete global.saChaosAuthSession;
+  manager.dispose();
+});
