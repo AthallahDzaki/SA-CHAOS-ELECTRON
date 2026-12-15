@@ -3792,23 +3792,54 @@ export class LocalConfigHandler {
     });
 
     router.post("/update-gifts", async (req, res) => {
-      let username = String(req.body["username"] || "").trim();
-      if (username === "") {
-        return res.status(400).json({ status: "error", message: "Username is required" });
-      }
+      let username = String(req.body["username"] || "").trim().replace(/^@+/, "");
+      const apiBaseUrl = String(
+        this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
+      ).replace(/\/+$/, "");
 
-      let response;
+      let giftData = [];
+      let sourceUsed = "sa-chaos-api";
+
+      // Primary: Self-hosted SA-CHAOS API (/api/gifts) — direct TikTok Webcast catalog, works offline/without username
       try {
-        response = await axios.get(
-          `https://indofinity.com/api/v1/gifts?username=${encodeURIComponent(username)}`,
-        );
-      } catch (error) {
-        return res
-          .status(500)
-          .json({ status: "error", message: "Failed to fetch gifts from source" });
+        const primaryRes = await axios.get(`${apiBaseUrl}/api/gifts?refresh=true`, {
+          timeout: 12000,
+          headers: { "User-Agent": OFFICIAL_USER_AGENT },
+        });
+        const list = primaryRes.data?.data?.gifts;
+        if (Array.isArray(list) && list.length > 0) {
+          giftData = list.map((item) => ({
+            gift_id: item.gift_id ?? item.id,
+            name: item.name,
+            diamond_count: item.diamond_count,
+            image: item.image || item.images?.image || "",
+          }));
+        }
+      } catch (primaryErr) {
+        console.warn("[LocalConfig] Primary SA-CHAOS /api/gifts fetch failed, trying IndoFinity fallback:", primaryErr.message);
       }
 
-      let giftData = Array.isArray(response.data?.data) ? response.data.data : [];
+      // Fallback: IndoFinity API (only if SA-CHAOS API unreachable and username was provided)
+      if (giftData.length === 0) {
+        if (!username) {
+          return res.status(502).json({
+            status: "error",
+            message: "Gagal mengambil daftar gift dari server SA-CHAOS. Coba lagi atau masukkan username untuk fallback.",
+          });
+        }
+        try {
+          const fallbackRes = await axios.get(
+            `https://indofinity.com/api/v1/gifts?username=${encodeURIComponent(username)}`,
+            { timeout: 12000 }
+          );
+          giftData = Array.isArray(fallbackRes.data?.data) ? fallbackRes.data.data : [];
+          sourceUsed = "indofinity-fallback";
+        } catch {
+          return res
+            .status(502)
+            .json({ status: "error", message: "Failed to fetch gifts from SA-CHAOS API and fallback source." });
+        }
+      }
       let currentGifts = this.readJSON(this.giftsPath, []);
       let currentImages = this.readJSON(this.giftImgPath, []);
 
@@ -3909,7 +3940,8 @@ export class LocalConfigHandler {
 
       return res.json({
         status: "success",
-        message: `Gifts updated successfully. ${addedGiftCount} gifts added,  ${removedGiftCount} gifts removed, ${removedImageCount} images removed.`,
+        source: sourceUsed,
+        message: `Gifts updated successfully (${sourceUsed}). ${addedGiftCount} gifts added, ${removedGiftCount} gifts removed.`,
         new_gifts: nextGifts,
       });
     });
