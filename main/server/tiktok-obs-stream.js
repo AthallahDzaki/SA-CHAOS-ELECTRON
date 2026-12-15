@@ -129,6 +129,14 @@ export function parseRoomResponse(bodyText) {
         message: "TikTok rejected the login session (20003). Please sign in to TikTok again.",
       };
     }
+    if (statusCode === 20800 || /no live auth/i.test(String(reason))) {
+      return {
+        ok: false,
+        code: "OBS_NO_LIVE_AUTH",
+        statusCode,
+        message: `TikTok account does not have PC LIVE / LIVE Studio permission (code ${statusCode}): ${reason}`,
+      };
+    }
     return {
       ok: false,
       code: statusCode === 4003202 ? "OBS_ROOM_NOT_ALLOWED" : "OBS_ROOM_REFUSED",
