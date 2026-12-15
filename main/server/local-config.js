@@ -4292,7 +4292,13 @@ export class LocalConfigHandler {
     });
 
     // ─── PAID ADD-ON: TikTok OBS Stream Key (Server Ed25519 Ticket Enforced) ───
-    router.get("/obs-stream/status", (_req, res) => {
+    router.get("/obs-stream/status", async (_req, res) => {
+      try {
+        const current = globalTikTokObsStreamService.getStatus();
+        if (current.catalog.topicsCount === 0 && current.catalog.gamesCount === 0) {
+          await globalTikTokObsStreamService.fetchCatalog().catch(() => {});
+        }
+      } catch {}
       return res.json({
         status: "success",
         data: globalTikTokObsStreamService.getStatus(),

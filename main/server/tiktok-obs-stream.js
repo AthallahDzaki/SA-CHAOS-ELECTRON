@@ -23,7 +23,6 @@ const ROOM_FINISH_URL =
   "https://webcast.tiktok.com/webcast/room/finish_abnormal/?aid=8311&app_name=tiktok_live_studio&channel=studio&device_platform=windows&live_mode=6";
 const CATALOG_URLS = [
   "https://webcast.tiktok.com/webcast/room/hashtag/list/?aid=8311&app_language=en-US&webcast_language=en-US",
-  "https://webcast.tiktok.com/webcast/room/game_tag/list/?aid=8311&app_language=en-US&webcast_language=en-US",
 ];
 const DESKTOP_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
@@ -226,6 +225,50 @@ export function mergeCatalogJson(catalog, url, bodyText) {
   if (!catalog.topics) catalog.topics = [];
   if (!catalog.games) catalog.games = [];
   const before = catalog.topics.length + catalog.games.length;
+  const topicIds = new Set(catalog.topics.map((t) => String(t.id)));
+  const gameIds = new Set(catalog.games.map((g) => String(g.id)));
+
+  // Fast-path explicit extraction for TikTok's official /webcast/room/hashtag/list/ schema
+  const rootData = value?.data && typeof value.data === "object" ? value.data : null;
+  if (rootData) {
+    const topicLists = [
+      rootData.third_party_hashtag,
+      rootData.hashtag,
+      rootData.hashtags,
+      rootData.game_hashtag ? [rootData.game_hashtag] : null,
+    ];
+    for (const list of topicLists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const id = toPositiveId(item.id ?? item.hashtag_id ?? item.id_str);
+        const title = String(item.title || item.name || "").trim();
+        if (id && title && !topicIds.has(id)) {
+          topicIds.add(id);
+          catalog.topics.push({ id, title });
+        }
+      }
+    }
+
+    if (Array.isArray(rootData.game_tag_list)) {
+      for (const item of rootData.game_tag_list) {
+        if (!item || typeof item !== "object") continue;
+        const id = toPositiveId(item.id ?? item.game_tag_id ?? item.id_str);
+        const name = String(item.show_name || item.full_name || item.name || item.title || "").trim();
+        const shortName = String(item.short_name || "").trim();
+        if (id && name && !gameIds.has(id)) {
+          gameIds.add(id);
+          catalog.games.push(shortName && shortName !== name ? { id, name, shortName } : { id, name });
+        }
+      }
+    }
+
+    if (catalog.topics.length + catalog.games.length > before) {
+      return catalog.topics.length + catalog.games.length - before;
+    }
+  }
+
+  // Recursive fallback for alternate TikTok payload structures
   const hint = String(url || "").toLowerCase();
 
   const walk = (node, pathParts) => {
@@ -257,9 +300,11 @@ export function mergeCatalogJson(catalog, url, bodyText) {
         (hasWord(["hashtag"]) ||
           ["hashtag", "topic", "categor"].some((w) => above.includes(w) || hint.includes(w)));
 
-      if (isGame && !catalog.games.some((g) => String(g.id) === id)) {
+      if (isGame && !gameIds.has(id)) {
+        gameIds.add(id);
         catalog.games.push({ id, name });
-      } else if (isTopic && !catalog.topics.some((t) => String(t.id) === id)) {
+      } else if (isTopic && !topicIds.has(id)) {
+        topicIds.add(id);
         catalog.topics.push({ id, title: name });
       }
     }
@@ -375,6 +420,7 @@ export async function verifyObsAddonTicket({
 export class TikTokObsStreamService {
   constructor(options = {}) {
     this.partition = options.partition || TIKTOK_PARTITION;
+    this.fetchImpl = options.fetchImpl || fetch;
     this.catalogPath =
       options.catalogPath ||
       (APP_DATA_ROOT ? path.join(APP_DATA_ROOT, "tiktok-obs-catalog.json") : null);
@@ -410,73 +456,57 @@ export class TikTokObsStreamService {
     }
   }
 
-  async _hasTikTokSessionCookie() {
-    if (!session || typeof session.fromPartition !== "function") return false;
+  async _getTikTokCookieHeader() {
+    if (!session || typeof session.fromPartition !== "function") {
+      return { hasSession: false, cookieHeader: "" };
+    }
     try {
       const partSess = session.fromPartition(this.partition);
       const cookies = await partSess.cookies.get({ domain: ".tiktok.com" });
-      return cookies.some((c) => c.name === "sessionid" && String(c.value || "").length > 8);
-    } catch {
-      return false;
-    }
-  }
-
-  async _withSignedInTikTokPage(taskFn) {
-    if (!BrowserWindow || !session) {
-      const err = new Error("Electron BrowserWindow is unavailable in this environment.");
-      err.code = "DESKTOP_ONLY";
-      throw err;
-    }
-
-    const hasCookie = await this._hasTikTokSessionCookie();
-    if (!hasCookie) {
-      const err = new Error("Please sign in to TikTok in SA-CHAOS first.");
-      err.code = "TIKTOK_NOT_LOGGED_IN";
-      throw err;
-    }
-
-    const win = new BrowserWindow({
-      show: false,
-      width: 900,
-      height: 700,
-      webPreferences: {
-        partition: this.partition,
-        nodeIntegration: false,
-        contextIsolation: true,
-        sandbox: true,
-      },
-    });
-
-    try {
-      win.webContents.setUserAgent(DESKTOP_UA);
-      await win.loadURL(TIKTOK_HOME_URL, { userAgent: DESKTOP_UA });
-      return await taskFn(win);
-    } finally {
-      if (!win.isDestroyed()) {
-        win.destroy();
+      const seen = new Map();
+      for (const c of cookies) {
+        if (c?.name && c?.value !== undefined) {
+          seen.set(c.name, c.value);
+        }
       }
+      const hasSession =
+        seen.has("sessionid") && String(seen.get("sessionid") || "").length > 8;
+      const cookieHeader = Array.from(seen.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join("; ");
+      return { hasSession, cookieHeader };
+    } catch {
+      return { hasSession: false, cookieHeader: "" };
     }
   }
 
   async fetchCatalog() {
     const nextCatalog = { topics: [], games: [], fetchedAt: null };
+    const { cookieHeader } = await this._getTikTokCookieHeader();
 
-    await this._withSignedInTikTokPage(async (win) => {
-      for (const url of CATALOG_URLS) {
-        const script = `(async () => {
-          try {
-            const res = await fetch(${JSON.stringify(url)}, { credentials: "include" });
-            return await res.text();
-          } catch (e) {
-            return "";
-          }
-        })()`;
-        const body = await win.webContents.executeJavaScript(script, true);
+    for (const url of CATALOG_URLS) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        const res = await this.fetchImpl(url, {
+          method: "GET",
+          headers: {
+            "User-Agent": DESKTOP_UA,
+            Accept: "application/json, text/plain, */*",
+            Referer: TIKTOK_HOME_URL,
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const body = await res.text();
         if (body) {
           mergeCatalogJson(nextCatalog, url, body);
         }
+      } catch (err) {
+        console.warn("[TikTokObsStream] Catalog fetch failed:", err?.message || err);
       }
-    });
+    }
 
     if (nextCatalog.topics.length > 0 || nextCatalog.games.length > 0) {
       nextCatalog.fetchedAt = new Date().toISOString();
@@ -488,6 +518,13 @@ export class TikTokObsStreamService {
   }
 
   async createRoom({ title = "Live", hashtagId = null, gameTagId = null } = {}) {
+    const { hasSession, cookieHeader } = await this._getTikTokCookieHeader();
+    if (!hasSession || !cookieHeader) {
+      const err = new Error("Please sign in to TikTok in SA-CHAOS first.");
+      err.code = "TIKTOK_NOT_LOGGED_IN";
+      throw err;
+    }
+
     const cleanTitle = String(title || "").trim() || "Live";
     const formPairs = [["title", cleanTitle]];
     if (hashtagId && /^\d+$/.test(String(hashtagId))) {
@@ -497,25 +534,27 @@ export class TikTokObsStreamService {
       formPairs.push(["game_tag_id", String(gameTagId)]);
     }
 
-    const rawBody = await this._withSignedInTikTokPage(async (win) => {
-      const script = `(async () => {
-        try {
-          const res = await fetch(${JSON.stringify(ROOM_CREATE_URL)}, {
-            method: "POST",
-            credentials: "include",
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams(${JSON.stringify(formPairs)}).toString()
-          });
-          return await res.text();
-        } catch (err) {
-          return "ERROR:" + String(err);
-        }
-      })()`;
-      return await win.webContents.executeJavaScript(script, true);
-    });
-
-    if (typeof rawBody === "string" && rawBody.startsWith("ERROR:")) {
-      const err = new Error(rawBody.slice(6).trim() || "TikTok room creation request failed.");
+    let rawBody;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const res = await this.fetchImpl(ROOM_CREATE_URL, {
+        method: "POST",
+        headers: {
+          "User-Agent": DESKTOP_UA,
+          Accept: "application/json, text/plain, */*",
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: "https://www.tiktok.com",
+          Referer: TIKTOK_HOME_URL,
+          Cookie: cookieHeader,
+        },
+        body: new URLSearchParams(formPairs).toString(),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      rawBody = await res.text();
+    } catch (fetchErr) {
+      const err = new Error(fetchErr?.message || "TikTok room creation request failed.");
       err.code = "OBS_ROOM_REFUSED";
       throw err;
     }
@@ -540,23 +579,32 @@ export class TikTokObsStreamService {
   }
 
   async endRoom() {
-    const rawBody = await this._withSignedInTikTokPage(async (win) => {
-      const script = `(async () => {
-        try {
-          const res = await fetch(${JSON.stringify(ROOM_FINISH_URL)}, {
-            method: "POST",
-            credentials: "include"
-          });
-          return await res.text();
-        } catch (err) {
-          return "ERROR:" + String(err);
-        }
-      })()`;
-      return await win.webContents.executeJavaScript(script, true);
-    });
+    const { hasSession, cookieHeader } = await this._getTikTokCookieHeader();
+    if (!hasSession || !cookieHeader) {
+      const err = new Error("Please sign in to TikTok in SA-CHAOS first.");
+      err.code = "TIKTOK_NOT_LOGGED_IN";
+      throw err;
+    }
 
-    if (typeof rawBody === "string" && rawBody.startsWith("ERROR:")) {
-      const err = new Error(rawBody.slice(6).trim() || "TikTok room end request failed.");
+    let rawBody;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const res = await this.fetchImpl(ROOM_FINISH_URL, {
+        method: "POST",
+        headers: {
+          "User-Agent": DESKTOP_UA,
+          Accept: "application/json, text/plain, */*",
+          Origin: "https://www.tiktok.com",
+          Referer: TIKTOK_HOME_URL,
+          Cookie: cookieHeader,
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      rawBody = await res.text();
+    } catch (fetchErr) {
+      const err = new Error(fetchErr?.message || "TikTok room end request failed.");
       err.code = "OBS_END_FAILED";
       throw err;
     }
