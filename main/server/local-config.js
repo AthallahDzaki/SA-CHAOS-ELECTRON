@@ -31,6 +31,10 @@ import {
   normalizeTikTokTarget,
   verifyConnectTicket,
 } from "./connect-ticket-verifier.js";
+import {
+  globalTikTokObsStreamService,
+  verifyObsAddonTicket,
+} from "./tiktok-obs-stream.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4287,6 +4291,97 @@ export class LocalConfigHandler {
       }
     });
 
+    // ─── PAID ADD-ON: TikTok OBS Stream Key (Server Ed25519 Ticket Enforced) ───
+    router.get("/obs-stream/status", (_req, res) => {
+      return res.json({
+        status: "success",
+        data: globalTikTokObsStreamService.getStatus(),
+      });
+    });
+
+    router.post("/obs-stream/catalog", async (_req, res) => {
+      const gate = await verifyObsAddonTicket({
+        accessToken: this.authSession?.accessToken || null,
+        boundTikTok: this.authSession?.tiktok_username || null,
+        apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
+      });
+      if (!gate.allowed) {
+        return res.status(gate.status || 403).json({
+          status: "error",
+          code: gate.code,
+          message: gate.message,
+        });
+      }
+      try {
+        const catalog = await globalTikTokObsStreamService.fetchCatalog();
+        return res.json({ status: "success", data: catalog });
+      } catch (err) {
+        return res.status(err?.code === "TIKTOK_NOT_LOGGED_IN" ? 401 : 502).json({
+          status: "error",
+          code: err?.code || "OBS_CATALOG_FAILED",
+          message: err?.message || "Failed to fetch TikTok LIVE catalog.",
+        });
+      }
+    });
+
+    router.post("/obs-stream/create", async (req, res) => {
+      const gate = await verifyObsAddonTicket({
+        accessToken: this.authSession?.accessToken || null,
+        boundTikTok: this.authSession?.tiktok_username || null,
+        apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
+      });
+      if (!gate.allowed) {
+        return res.status(gate.status || 403).json({
+          status: "error",
+          code: gate.code,
+          message: gate.message,
+        });
+      }
+      try {
+        const room = await globalTikTokObsStreamService.createRoom({
+          title: req.body?.title || "Live",
+          hashtagId: req.body?.hashtagId || req.body?.hashtag_id || null,
+          gameTagId: req.body?.gameTagId || req.body?.game_tag_id || null,
+        });
+        return res.json({ status: "success", data: room });
+      } catch (err) {
+        const httpStatus =
+          err?.code === "TIKTOK_NOT_LOGGED_IN" || err?.code === "TIKTOK_SESSION_EXPIRED" ? 401 : 502;
+        return res.status(httpStatus).json({
+          status: "error",
+          code: err?.code || "OBS_ROOM_REFUSED",
+          message: err?.message || "Failed to create TikTok LIVE room.",
+        });
+      }
+    });
+
+    router.post("/obs-stream/end", async (_req, res) => {
+      const gate = await verifyObsAddonTicket({
+        accessToken: this.authSession?.accessToken || null,
+        boundTikTok: this.authSession?.tiktok_username || null,
+        apiBaseUrl: this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
+      });
+      if (!gate.allowed) {
+        return res.status(gate.status || 403).json({
+          status: "error",
+          code: gate.code,
+          message: gate.message,
+        });
+      }
+      try {
+        const result = await globalTikTokObsStreamService.endRoom();
+        return res.json({ status: "success", data: result });
+      } catch (err) {
+        const httpStatus =
+          err?.code === "TIKTOK_NOT_LOGGED_IN" || err?.code === "TIKTOK_SESSION_EXPIRED" ? 401 : 502;
+        return res.status(httpStatus).json({
+          status: "error",
+          code: err?.code || "OBS_END_FAILED",
+          message: err?.message || "Failed to end TikTok LIVE room.",
+        });
+      }
+    });
+
     return router;
   }
 
@@ -4314,6 +4409,10 @@ export class LocalConfigHandler {
       "/config/mediashare/control",
       "/config/handle-tiktok-config",
       "/config/tiktok/capture-cookies",
+      "/config/obs-stream/status",
+      "/config/obs-stream/catalog",
+      "/config/obs-stream/create",
+      "/config/obs-stream/end",
       "/config/set-game-mode",
       "/config/handle-gift-config",
       "/config/handle-goal-config",
