@@ -335,9 +335,9 @@ export function mergeCatalogJson(catalog, url, bodyText) {
 }
 
 /**
- * Authoritative paid add-on verification:
+ * Authoritative Free Add-on engagement verification:
  * Requests an Ed25519-signed ticket from SA-CHAOS API (/api/addons/obs-key/ticket)
- * and verifies its signature + `addon === 'SA-CHAOS-OBS-KEY'` locally with the bundled public key.
+ * and verifies auth, TikTok bind, signature, and `addon === 'SA-CHAOS-OBS-KEY'` locally with the bundled public key.
  */
 export async function verifyObsAddonTicket({
   accessToken,
