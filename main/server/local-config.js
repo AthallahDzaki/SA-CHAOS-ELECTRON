@@ -1262,12 +1262,37 @@ export class LocalConfigHandler {
         global.tokenOwner = "";
       }
 
+      if (user && accessToken) {
+        // Non-blocking pull of Website Cloud Settings for the active game
+        this.pullCloudConfig().catch((err) => {
+          console.warn("[LocalConfig] Cloud config auto-pull skipped:", err?.message || err);
+        });
+      }
+
       return res.json({
         status: "success",
         authenticated: Boolean(user),
         tiktok_username: this.authSession.tiktok_username,
         syncedAt: this.authSession.syncedAt,
       });
+    });
+
+    router.post("/cloud/pull", async (req, res) => {
+      try {
+        const result = await this.pullCloudConfig(req.body?.productKey || null);
+        return res.json({ status: "success", ...result });
+      } catch (err) {
+        return res.status(502).json({ status: "error", message: err?.message || "Gagal menarik setting Cloud." });
+      }
+    });
+
+    router.post("/cloud/push", async (req, res) => {
+      try {
+        const result = await this.pushCloudConfig(req.body?.productKey || null);
+        return res.json({ status: "success", ...result });
+      } catch (err) {
+        return res.status(502).json({ status: "error", message: err?.message || "Gagal menyimpan setting ke Cloud." });
+      }
     });
 
     router.get("/auth/status", (_req, res) => {
@@ -5152,6 +5177,92 @@ export class LocalConfigHandler {
     }
 
     return res;
+  }
+
+  async pullCloudConfig(productKeyOverride = null) {
+    const token = this.authSession?.accessToken;
+    const apiBase = String(this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id").replace(/\/+$/, "");
+    const productKey = normalizeProductKey(productKeyOverride || this.getProductCode());
+    if (!token || !productKey || productKey === PRODUCT_KEYS.UNKNOWN) {
+      return { synced: false, reason: "NO_AUTH_OR_PRODUCT" };
+    }
+
+    const response = await axios.get(`${apiBase}/api/cloud-config/${encodeURIComponent(productKey)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 8000,
+    });
+    const cloud = response?.data?.data?.config;
+    if (!cloud || typeof cloud !== "object" || Object.keys(cloud).length === 0) {
+      return { synced: false, reason: "EMPTY_CLOUD_CONFIG", productKey };
+    }
+
+    // Merge cloud General settings into local config (never overwrite local GTA_PATH!)
+    if (cloud.general && typeof cloud.general === "object") {
+      const localCfg = this.getConfig();
+      const safeGeneral = { ...cloud.general };
+      delete safeGeneral.GTA_PATH;
+      localCfg.General = { ...(localCfg.General || {}), ...safeGeneral };
+      this.writeJSON(this.configPath, localCfg);
+    }
+
+    // Merge cloud Gift mappings onto local gifts.json while preserving local gift icons
+    if (Array.isArray(cloud.gifts) && cloud.gifts.length > 0) {
+      const localGifts = this.readJSON(this.giftsPath, []);
+      if (Array.isArray(localGifts) && localGifts.length > 0) {
+        const cloudById = new Map(cloud.gifts.map((g) => [String(g.id), g]));
+        const merged = localGifts.map((lg) => {
+          const cg = cloudById.get(String(lg.id));
+          if (!cg) return lg;
+          return {
+            ...lg,
+            run_effect: cg.run_effect ?? lg.run_effect,
+            custom_label: cg.custom_label ?? lg.custom_label,
+            duration: cg.duration ?? lg.duration,
+            repeat_count: cg.repeat_count ?? lg.repeat_count,
+            run_count: cg.run_count ?? lg.run_count,
+            ...(Array.isArray(cg.run_combo) ? { run_combo: cg.run_combo } : {}),
+          };
+        });
+        this.writeJSON(this.giftsPath, merged);
+      } else {
+        this.writeJSON(this.giftsPath, cloud.gifts);
+      }
+    }
+
+    return { synced: true, productKey, updatedAt: response?.data?.data?.updated_at || null };
+  }
+
+  async pushCloudConfig(productKeyOverride = null) {
+    const token = this.authSession?.accessToken;
+    const apiBase = String(this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id").replace(/\/+$/, "");
+    const productKey = normalizeProductKey(productKeyOverride || this.getProductCode());
+    if (!token || !productKey || productKey === PRODUCT_KEYS.UNKNOWN) {
+      return { synced: false, reason: "NO_AUTH_OR_PRODUCT" };
+    }
+
+    const localCfg = this.getConfig();
+    const generalCopy = { ...(localCfg.General || {}) };
+    delete generalCopy.GTA_PATH;
+    const localGifts = this.readJSON(this.giftsPath, []);
+    const compactGifts = Array.isArray(localGifts)
+      ? localGifts.map((g) => ({
+          id: g.id,
+          name: g.name,
+          diamond_count: g.diamond_count,
+          run_effect: g.run_effect,
+          custom_label: g.custom_label || "",
+          duration: Number(g.duration || 0),
+          repeat_count: Number(g.repeat_count || g.run_count || 1),
+          ...(Array.isArray(g.run_combo) && g.run_combo.length > 0 ? { run_combo: g.run_combo } : {}),
+        }))
+      : [];
+
+    const response = await axios.put(
+      `${apiBase}/api/cloud-config/${encodeURIComponent(productKey)}`,
+      { general: generalCopy, gifts: compactGifts },
+      { headers: { Authorization: `Bearer ${token}` }, timeout: 8000 }
+    );
+    return { synced: true, productKey, updatedAt: response?.data?.data?.updated_at || null };
   }
 
   async switchProduct(newProductRaw, { force = false, metadata = null } = {}) {
