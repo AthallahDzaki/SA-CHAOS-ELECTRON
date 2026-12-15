@@ -736,6 +736,11 @@ export class LocalConfigHandler {
 
     this.syncTimer = null;
     this.eventClients = new Set();
+    this.syncClientId = `electron-${crypto.randomUUID()}`;
+    this.cloudSyncAbort = null;
+    this.cloudSyncReconnectTimer = null;
+    this.cloudPushTimer = null;
+    this.isApplyingCloudConfig = false;
     this.licensedProduct = null;
     this.licensedEdition = null;
     this.licensedVersion = null;
@@ -1267,10 +1272,13 @@ export class LocalConfigHandler {
       }
 
       if (user && accessToken) {
-        // Non-blocking pull of Website Cloud Settings for the active game
-        this.pullCloudConfig().catch((err) => {
+        // Non-blocking reconciliation + live SSE stream for Website Cloud Settings
+        this.pullCloudConfig(null, { reconcileLocal: true }).catch((err) => {
           console.warn("[LocalConfig] Cloud config auto-pull skipped:", err?.message || err);
         });
+        this.startCloudRealtimeSync();
+      } else {
+        this.stopCloudRealtimeSync();
       }
 
       return res.json({
@@ -1283,7 +1291,9 @@ export class LocalConfigHandler {
 
     router.post("/cloud/pull", async (req, res) => {
       try {
-        const result = await this.pullCloudConfig(req.body?.productKey || null);
+        const result = await this.pullCloudConfig(req.body?.productKey || null, {
+          reconcileLocal: req.body?.reconcileLocal === true,
+        });
         return res.json({ status: "success", ...result });
       } catch (err) {
         return res.status(502).json({ status: "error", message: err?.message || "Gagal menarik setting Cloud." });
@@ -1292,6 +1302,10 @@ export class LocalConfigHandler {
 
     router.post("/cloud/push", async (req, res) => {
       try {
+        if (this.cloudPushTimer) {
+          clearTimeout(this.cloudPushTimer);
+          this.cloudPushTimer = null;
+        }
         const result = await this.pushCloudConfig(req.body?.productKey || null);
         return res.json({ status: "success", ...result });
       } catch (err) {
@@ -1742,6 +1756,7 @@ export class LocalConfigHandler {
         source: "setgoal",
         goal: goalConfig,
       });
+      this.scheduleCloudPush("setgoal");
 
       return res.json({ status: "success", message: "Goal config updated", goal: goalConfig });
     });
@@ -1817,6 +1832,7 @@ export class LocalConfigHandler {
         source: "handle-goal-config",
         goal: goalConfig,
       });
+      this.scheduleCloudPush("handle-goal-config");
 
       return res.json({ status: "success", goals: goalConfig.goals });
     });
@@ -1923,6 +1939,7 @@ export class LocalConfigHandler {
         source: "handle-spinwheel-config",
         spinwheel,
       });
+      this.scheduleCloudPush("handle-spinwheel-config");
 
       return res.json({ status: "success", spinwheel });
     });
@@ -2102,6 +2119,7 @@ export class LocalConfigHandler {
         product: productKey,
         excludedEffects: normalized,
       });
+      this.scheduleCloudPush("handle-excluded-effects", 150, productKey);
 
       console.log(`[LocalConfig] Saved ${normalized.length} excluded effects for product ${productKey}`);
       return res.json({
@@ -2218,6 +2236,7 @@ export class LocalConfigHandler {
         source: "handle-vote-config",
         voteConfig: finalVoteConfig,
       });
+      this.scheduleCloudPush("handle-vote-config");
 
       return res.json({ status: "success", data: finalVoteConfig });
     });
@@ -3103,6 +3122,8 @@ export class LocalConfigHandler {
         this.syncEffectsFromGithub("product-switch").catch((err) =>
           console.warn("[LocalConfig] Product switch sync error:", err.message)
         );
+      } else {
+        this.scheduleCloudPush("handle-general-config");
       }
 
       return res.json({
@@ -3130,6 +3151,15 @@ export class LocalConfigHandler {
         GeneralConfig.General.AudioVolume = normalized;
       }
       const sent = broadcastAudioVolume(normalized);
+      this.emitUpdate("audio-volume", {
+        source: "audio-volume",
+        audioVolume: normalized,
+      });
+      this.emitUpdate("config", {
+        source: "audio-volume",
+        config,
+      });
+      this.scheduleCloudPush("audio-volume", 80);
       return res.json({ ok: true, audioVolume: normalized, sent });
     });
 
@@ -3628,6 +3658,7 @@ export class LocalConfigHandler {
         source: "handle-tiktok-config",
         config,
       });
+      this.scheduleCloudPush("handle-tiktok-config");
 
       if (global.TiktokHandler && typeof global.TiktokHandler.reloadConfigFromGeneral === "function") {
         global.TiktokHandler.reloadConfigFromGeneral();
@@ -3791,6 +3822,7 @@ export class LocalConfigHandler {
         source: "handle-gift-config",
         gifts,
       });
+      this.scheduleCloudPush("handle-gift-config");
 
       return res.json({ status: "success", gift: targetGift });
     });
@@ -4040,6 +4072,7 @@ export class LocalConfigHandler {
         source: "handle-saweria-config",
         saweria,
       });
+      this.scheduleCloudPush("handle-saweria-config");
 
       return res.json({ status: "success" });
     });
@@ -4239,6 +4272,7 @@ export class LocalConfigHandler {
         bagibagiAlertboxUrl: validBagiBagiUrl,
       });
 
+      this.scheduleCloudPush("donation-relay");
       return res.json(buildDonationRelayResponse(nextRelay));
     });
 
@@ -5381,88 +5415,646 @@ export class LocalConfigHandler {
     return res;
   }
 
-  async pullCloudConfig(productKeyOverride = null) {
+  isConfiguredCloudGift(gift) {
+    if (!gift || typeof gift !== "object") return false;
+    const runEffect = String(gift.run_effect || "").trim().toLowerCase();
+    const hasEffect = Boolean(runEffect && runEffect !== "disable");
+    const hasCustomLabel = String(gift.custom_label || "").trim().length > 0;
+    const hasCombo = Array.isArray(gift.run_combo) && gift.run_combo.length > 0;
+    const hasDuration = Number(gift.duration || 0) > 0;
+    const hasRepeat = Number(gift.repeat_count || gift.run_count || 1) > 1;
+    return hasEffect || hasCustomLabel || hasCombo || hasDuration || hasRepeat;
+  }
+
+  buildCloudSnapshot(productKeyOverride = null) {
+    const productKey = normalizeProductKey(productKeyOverride || this.getProductCode());
+    const currentProduct = normalizeProductKey(this.getProductCode());
+    const isCurrentProduct = productKey === currentProduct;
+
+    const localCfg = this.getConfig();
+    const generalCopy = { ...(localCfg.General || {}) };
+    delete generalCopy.GTA_PATH;
+    if (localCfg.ComboEffect && typeof localCfg.ComboEffect === "object") {
+      generalCopy.ComboEffect = { ...localCfg.ComboEffect };
+    }
+
+    const giftsFilePath = isCurrentProduct ? this.giftsPath : this.getProductGiftsPath(productKey);
+    const rawGifts = this.readJSON(giftsFilePath, []);
+    const configuredGifts = Array.isArray(rawGifts)
+      ? rawGifts
+          .filter((g) => this.isConfiguredCloudGift(g))
+          .map((g) => ({
+            id: g.id,
+            name: g.name,
+            diamond_count: Number(g.diamond_count || 0),
+            run_effect: String(g.run_effect || ""),
+            custom_label: String(g.custom_label || ""),
+            duration: Number(g.duration || 0),
+            repeat_count: Math.max(1, Number(g.repeat_count || g.run_count || 1)),
+            run_count: Math.max(1, Number(g.repeat_count || g.run_count || 1)),
+            ...(Array.isArray(g.run_combo) && g.run_combo.length > 0 ? { run_combo: g.run_combo } : {}),
+          }))
+      : [];
+
+    const spinwheelFilePath = isCurrentProduct
+      ? this.spinwheelPath
+      : this.getProductSpinwheelPath(productKey);
+    const rawSpinwheel = this.readJSON(spinwheelFilePath, {
+      effects: [],
+      settings: { ...DEFAULT_SPINWHEEL_SETTINGS },
+    });
+    const spinwheel = {
+      effects: Array.isArray(rawSpinwheel?.effects) ? rawSpinwheel.effects : [],
+      settings: {
+        ...DEFAULT_SPINWHEEL_SETTINGS,
+        ...(rawSpinwheel?.settings && typeof rawSpinwheel.settings === "object" ? rawSpinwheel.settings : {}),
+      },
+    };
+
+    const goalFilePath = isCurrentProduct ? this.goalPath : this.getProductGoalPath(productKey);
+    const goal = this.normalizeGoalConfig(
+      this.readJSON(goalFilePath, { goals: [], id: "", effect: "" })
+    );
+
+    const vote = this.getVoteConfig();
+    const rawSaweria = this.readJSON(this.saweriaPath, []);
+    const saweria = Array.isArray(rawSaweria) ? rawSaweria : [];
+    const excludedEffects = this.getExcludedEffects(productKey);
+
+    const rawRelay = localCfg.DonationRelay && typeof localCfg.DonationRelay === "object"
+      ? localCfg.DonationRelay
+      : {};
+    const donationRelay = {
+      Enabled: Boolean(rawRelay.Enabled),
+      Provider: String(rawRelay.Provider || "saweria"),
+      RelayUrl: String(rawRelay.RelayUrl || ""),
+      UserKey: String(rawRelay.UserKey || ""),
+      SaweriaStreamKey: String(rawRelay.SaweriaStreamKey || ""),
+      SociaBuzzChannelId: String(rawRelay.SociaBuzzChannelId || ""),
+      TrakteerOverlayToken: String(rawRelay.TrakteerOverlayToken || ""),
+      TakoOverlayKey: String(rawRelay.TakoOverlayKey || ""),
+      BagiBagiAlertboxUrl: String(rawRelay.BagiBagiAlertboxUrl || ""),
+      IndofinityReforward: Boolean(rawRelay.IndofinityReforward),
+    };
+
+    const rawTiktok = localCfg.Tiktok && typeof localCfg.Tiktok === "object" ? localCfg.Tiktok : {};
+    const tiktok = {};
+    [
+      "Provider",
+      "TiktokUseIndofinity",
+      "AutoFallbackEnabled",
+      "TiktokVoteEnable",
+      "TiktokVoteCooldown",
+      "TiktokFollowEnable",
+      "TiktokFollowCooldown",
+      "TiktokShareEnable",
+      "TiktokShareCooldown",
+      "TiktokLikeEnable",
+      "TiktokLikeCooldown",
+      "TiktokCommentEnable",
+      "TiktokCommentCooldown",
+    ].forEach((k) => {
+      if (rawTiktok[k] !== undefined) {
+        tiktok[k] = rawTiktok[k];
+      }
+    });
+
+    return {
+      general: generalCopy,
+      gifts: configuredGifts,
+      spinwheel,
+      vote,
+      goal,
+      saweria,
+      excludedEffects,
+      donationRelay,
+      tiktok,
+    };
+  }
+
+  applyCloudBundleToLocal(productKey, cloud, { reconcileLocal = false, source = "cloud-sync" } = {}) {
+    if (!cloud || typeof cloud !== "object") {
+      return { appliedSections: [], missingLocalSections: [] };
+    }
+    const targetProduct = normalizeProductKey(productKey || this.getProductCode());
+    const currentProduct = normalizeProductKey(this.getProductCode());
+    const isCurrentProduct = targetProduct === currentProduct;
+    const appliedSections = [];
+    const missingLocalSections = [];
+
+    this.isApplyingCloudConfig = true;
+    try {
+      const localCfg = this.getConfig();
+      const prevVolume = normalizeAudioVolume(localCfg.General?.AudioVolume, 100);
+      const prevTraffic = localCfg.General?.TrafficDensity;
+      let configDirty = false;
+      let audioVolumeChanged = false;
+      let nextAudioVolume = prevVolume;
+      let trafficChanged = false;
+
+      if (cloud.general && typeof cloud.general === "object" && Object.keys(cloud.general).length > 0) {
+        const safeGeneral = { ...cloud.general };
+        delete safeGeneral.GTA_PATH;
+        const incomingCombo =
+          safeGeneral.ComboEffect && typeof safeGeneral.ComboEffect === "object"
+            ? safeGeneral.ComboEffect
+            : safeGeneral.comboEffect && typeof safeGeneral.comboEffect === "object"
+              ? safeGeneral.comboEffect
+              : null;
+        delete safeGeneral.ComboEffect;
+        delete safeGeneral.comboEffect;
+
+        if (incomingCombo) {
+          localCfg.ComboEffect = { ...(localCfg.ComboEffect || {}), ...incomingCombo };
+          configDirty = true;
+        }
+
+        if (Object.keys(safeGeneral).length > 0) {
+          localCfg.General = { ...(localCfg.General || {}), ...safeGeneral };
+          if (safeGeneral.AudioVolume !== undefined || safeGeneral.audioVolume !== undefined) {
+            nextAudioVolume = normalizeAudioVolume(
+              safeGeneral.AudioVolume ?? safeGeneral.audioVolume,
+              prevVolume
+            );
+            localCfg.General.AudioVolume = nextAudioVolume;
+            audioVolumeChanged = nextAudioVolume !== prevVolume || source === "cloud-sse";
+          }
+          if (localCfg.General.TrafficDensity !== prevTraffic) {
+            trafficChanged = true;
+          }
+          configDirty = true;
+        }
+        appliedSections.push("general");
+      } else if (reconcileLocal && Object.keys(localCfg.General || {}).length > 0) {
+        missingLocalSections.push("general");
+      }
+
+      if (cloud.tiktok && typeof cloud.tiktok === "object" && Object.keys(cloud.tiktok).length > 0) {
+        const safeTiktok = { ...cloud.tiktok };
+        delete safeTiktok.IndofinityApiToken;
+        delete safeTiktok.SessionId;
+        delete safeTiktok.Cookies;
+        localCfg.Tiktok = { ...(localCfg.Tiktok || {}), ...safeTiktok };
+        configDirty = true;
+        appliedSections.push("tiktok");
+      }
+
+      if (cloud.donationRelay && typeof cloud.donationRelay === "object" && Object.keys(cloud.donationRelay).length > 0) {
+        const safeRelay = { ...cloud.donationRelay };
+        delete safeRelay.WebhookSecret;
+        const prevBagibagi = String(localCfg.DonationRelay?.BagiBagiAlertboxUrl || "");
+        localCfg.DonationRelay = { ...(localCfg.DonationRelay || {}), ...safeRelay };
+        configDirty = true;
+        appliedSections.push("donationRelay");
+        if (
+          isCurrentProduct &&
+          String(localCfg.DonationRelay.BagiBagiAlertboxUrl || "") !== prevBagibagi
+        ) {
+          const media = normalizeMediaShareConfig(localCfg.MediaShare);
+          broadcastMediaShareConfig({
+            ...media,
+            bagibagiAlertboxUrl: String(localCfg.DonationRelay.BagiBagiAlertboxUrl || ""),
+          });
+        }
+      } else if (reconcileLocal && localCfg.DonationRelay && Object.keys(localCfg.DonationRelay).length > 0) {
+        missingLocalSections.push("donationRelay");
+      }
+
+      if (configDirty) {
+        this.ensureConfigShape(localCfg);
+        this.writeJSON(this.configPath, localCfg);
+        if (GeneralConfig?.General && localCfg.General?.AudioVolume !== undefined) {
+          GeneralConfig.General.AudioVolume = localCfg.General.AudioVolume;
+        }
+        if (audioVolumeChanged) {
+          broadcastAudioVolume(nextAudioVolume);
+          this.emitUpdate("audio-volume", {
+            source,
+            audioVolume: nextAudioVolume,
+          });
+        }
+        if (trafficChanged) {
+          broadcastTrafficDensity(localCfg.General.TrafficDensity);
+        }
+        if (
+          currentProduct === PRODUCT_KEYS.DE &&
+          localCfg.General?.GTA_PATH &&
+          localCfg.General.GTA_PATH !== "empty" &&
+          (trafficChanged || cloud.general?.EnableEntryInfoPoolPatch !== undefined || cloud.general?.EntryInfoPoolSize !== undefined)
+        ) {
+          syncChaosModIni(localCfg.General.GTA_PATH, {
+            trafficDensity: localCfg.General.TrafficDensity,
+            enableEntryInfoPoolPatch: localCfg.General.EnableEntryInfoPoolPatch,
+            entryInfoPoolSize: localCfg.General.EntryInfoPoolSize,
+          });
+        }
+        if (cloud.tiktok && global.TiktokHandler?.reloadConfigFromGeneral) {
+          global.TiktokHandler.reloadConfigFromGeneral();
+        }
+        this.emitUpdate("config", {
+          source,
+          config: localCfg,
+          product: currentProduct,
+        });
+      }
+
+      const localGifts = this.readJSON(
+        isCurrentProduct ? this.giftsPath : this.getProductGiftsPath(targetProduct),
+        []
+      );
+      const localHasConfiguredGifts = Array.isArray(localGifts) && localGifts.some((g) => this.isConfiguredCloudGift(g));
+      const cloudHasGiftsArray = Array.isArray(cloud.gifts);
+
+      if (cloudHasGiftsArray && (cloud.gifts.length > 0 || !reconcileLocal)) {
+        const cloudById = new Map(cloud.gifts.map((g) => [String(g.id), g]));
+        let nextGifts = [];
+        if (Array.isArray(localGifts) && localGifts.length > 0) {
+          const seenIds = new Set();
+          nextGifts = localGifts.map((lg) => {
+            const key = String(lg.id);
+            seenIds.add(key);
+            const cg = cloudById.get(key);
+            if (!cg) {
+              // On live sync (e.g. Web removed mapping), clear trigger but retain gift catalog entry & icon
+              if (!reconcileLocal) {
+                const cleared = {
+                  ...lg,
+                  run_effect: "",
+                  custom_label: "",
+                  duration: 0,
+                  repeat_count: 1,
+                  run_count: 1,
+                };
+                delete cleared.run_combo;
+                return cleared;
+              }
+              return lg;
+            }
+            const nextRepeat = Math.max(1, Number(cg.repeat_count ?? cg.run_count ?? lg.repeat_count ?? 1));
+            const updated = {
+              ...lg,
+              run_effect: String(cg.run_effect ?? ""),
+              custom_label: String(cg.custom_label ?? ""),
+              duration: Number(cg.duration ?? 0),
+              repeat_count: nextRepeat,
+              run_count: nextRepeat,
+            };
+            if (Array.isArray(cg.run_combo) && cg.run_combo.length > 0) {
+              updated.run_combo = cg.run_combo;
+            } else {
+              delete updated.run_combo;
+            }
+            return updated;
+          });
+          // Also append any cloud-only gift IDs if not in local catalog yet
+          for (const cg of cloud.gifts) {
+            if (!seenIds.has(String(cg.id))) {
+              nextGifts.push({
+                id: cg.id,
+                name: cg.name || `Gift #${cg.id}`,
+                diamond_count: Number(cg.diamond_count || 0),
+                run_effect: String(cg.run_effect || ""),
+                custom_label: String(cg.custom_label || ""),
+                duration: Number(cg.duration || 0),
+                repeat_count: Math.max(1, Number(cg.repeat_count || cg.run_count || 1)),
+                run_count: Math.max(1, Number(cg.repeat_count || cg.run_count || 1)),
+                ...(Array.isArray(cg.run_combo) && cg.run_combo.length > 0 ? { run_combo: cg.run_combo } : {}),
+              });
+            }
+          }
+        } else {
+          nextGifts = cloud.gifts;
+        }
+        this.saveGifts(nextGifts, targetProduct);
+        if (isCurrentProduct) {
+          this.emitUpdate("gifts", { source, gifts: nextGifts, product: targetProduct });
+        }
+        appliedSections.push("gifts");
+      } else if (reconcileLocal && localHasConfiguredGifts) {
+        missingLocalSections.push("gifts");
+      }
+
+      if (
+        cloud.spinwheel &&
+        typeof cloud.spinwheel === "object" &&
+        ((Array.isArray(cloud.spinwheel.effects) && cloud.spinwheel.effects.length > 0) ||
+          (cloud.spinwheel.settings && Object.keys(cloud.spinwheel.settings).length > 0) ||
+          !reconcileLocal)
+      ) {
+        const nextSpinwheel = {
+          effects: Array.isArray(cloud.spinwheel.effects) ? cloud.spinwheel.effects : [],
+          settings: {
+            ...DEFAULT_SPINWHEEL_SETTINGS,
+            ...(cloud.spinwheel.settings && typeof cloud.spinwheel.settings === "object"
+              ? cloud.spinwheel.settings
+              : {}),
+          },
+        };
+        this.saveSpinwheelConfig(nextSpinwheel, targetProduct);
+        if (isCurrentProduct) {
+          this.emitUpdate("spinwheel", { source, spinwheel: nextSpinwheel, product: targetProduct });
+        }
+        appliedSections.push("spinwheel");
+      } else if (reconcileLocal) {
+        const localSpin = this.readJSON(
+          isCurrentProduct ? this.spinwheelPath : this.getProductSpinwheelPath(targetProduct),
+          { effects: [] }
+        );
+        if (Array.isArray(localSpin?.effects) && localSpin.effects.length > 0) {
+          missingLocalSections.push("spinwheel");
+        }
+      }
+
+      if (
+        cloud.vote &&
+        typeof cloud.vote === "object" &&
+        ((Array.isArray(cloud.vote.giftPoints) && cloud.vote.giftPoints.length > 0) ||
+          (cloud.vote.settings && Object.keys(cloud.vote.settings).length > 0) ||
+          !reconcileLocal)
+      ) {
+        const prevVote = this.getVoteConfig();
+        const nextVote = {
+          settings: {
+            ...(prevVote.settings || {}),
+            ...(cloud.vote.settings && typeof cloud.vote.settings === "object" ? cloud.vote.settings : {}),
+          },
+          giftPoints: Array.isArray(cloud.vote.giftPoints) ? cloud.vote.giftPoints : prevVote.giftPoints || [],
+        };
+        this.writeJSON(this.voteConfigPath, nextVote);
+        if (localCfg.Tiktok) {
+          localCfg.Tiktok.TiktokVoteEnable = Boolean(nextVote.settings.enabled);
+          localCfg.Tiktok.TiktokVoteCooldown = Number(nextVote.settings.cooldown || 30000);
+          this.writeJSON(this.configPath, localCfg);
+        }
+        if (global.TiktokHandler) {
+          global.TiktokHandler.reloadConfigFromGeneral?.();
+          global.TiktokHandler.reloadVoteConfig?.();
+          global.TiktokHandler.broadcastVoteToSSE?.(true);
+        }
+        this.emitUpdate("vote-config", { source, voteConfig: nextVote });
+        appliedSections.push("vote");
+      } else if (reconcileLocal) {
+        const localVote = this.readJSON(this.voteConfigPath, null);
+        if (localVote && Array.isArray(localVote.giftPoints) && localVote.giftPoints.length > 0) {
+          missingLocalSections.push("vote");
+        }
+      }
+
+      if (
+        cloud.goal &&
+        typeof cloud.goal === "object" &&
+        ((Array.isArray(cloud.goal.goals) && cloud.goal.goals.length > 0) || !reconcileLocal)
+      ) {
+        const normalizedGoal = this.normalizeGoalConfig(cloud.goal);
+        if (isCurrentProduct) {
+          this.writeJSON(this.goalPath, normalizedGoal);
+        }
+        this.writeJSON(this.getProductGoalPath(targetProduct), normalizedGoal);
+        if (isCurrentProduct) {
+          this.emitUpdate("goal", { source, goal: normalizedGoal, product: targetProduct });
+        }
+        appliedSections.push("goal");
+      } else if (reconcileLocal) {
+        const localGoal = this.readJSON(
+          isCurrentProduct ? this.goalPath : this.getProductGoalPath(targetProduct),
+          { goals: [] }
+        );
+        if (Array.isArray(localGoal?.goals) && localGoal.goals.length > 0) {
+          missingLocalSections.push("goal");
+        }
+      }
+
+      const cloudSaweriaRules = Array.isArray(cloud.saweria)
+        ? cloud.saweria
+        : cloud.saweria && Array.isArray(cloud.saweria.rules)
+          ? cloud.saweria.rules
+          : null;
+      if (Array.isArray(cloudSaweriaRules) && (cloudSaweriaRules.length > 0 || !reconcileLocal)) {
+        this.writeJSON(this.saweriaPath, cloudSaweriaRules);
+        this.emitUpdate("saweria", { source, saweria: cloudSaweriaRules });
+        appliedSections.push("saweria");
+      } else if (reconcileLocal) {
+        const localSaweria = this.readJSON(this.saweriaPath, []);
+        if (Array.isArray(localSaweria) && localSaweria.length > 0) {
+          missingLocalSections.push("saweria");
+        }
+      }
+
+      if (Array.isArray(cloud.excludedEffects) && (cloud.excludedEffects.length > 0 || !reconcileLocal)) {
+        this.saveExcludedEffects(cloud.excludedEffects, targetProduct);
+        if (isCurrentProduct) {
+          this.emitUpdate("excluded-effects", {
+            source,
+            product: targetProduct,
+            excludedEffects: cloud.excludedEffects,
+          });
+        }
+        appliedSections.push("excludedEffects");
+      } else if (reconcileLocal) {
+        const localExcluded = this.getExcludedEffects(targetProduct);
+        if (Array.isArray(localExcluded) && localExcluded.length > 0) {
+          missingLocalSections.push("excludedEffects");
+        }
+      }
+
+      return { appliedSections, missingLocalSections };
+    } finally {
+      this.isApplyingCloudConfig = false;
+    }
+  }
+
+  scheduleCloudPush(reason = "local-edit", delayMs = 180, productKeyOverride = null) {
+    if (this.isApplyingCloudConfig) return;
+    if (!this.authSession?.accessToken) return;
+    const targetProduct = normalizeProductKey(productKeyOverride || this.getProductCode());
+    if (!targetProduct || targetProduct === PRODUCT_KEYS.UNKNOWN) return;
+
+    if (this.cloudPushTimer) {
+      clearTimeout(this.cloudPushTimer);
+    }
+    this.cloudPushTimer = setTimeout(() => {
+      this.cloudPushTimer = null;
+      this.pushCloudConfig(targetProduct).catch((err) => {
+        console.warn(`[LocalConfig] Auto-push cloud (${reason}) warning:`, err?.message || err);
+      });
+    }, Math.max(40, Number(delayMs) || 180));
+  }
+
+  stopCloudRealtimeSync() {
+    if (this.cloudSyncReconnectTimer) {
+      clearTimeout(this.cloudSyncReconnectTimer);
+      this.cloudSyncReconnectTimer = null;
+    }
+    if (this.cloudSyncAbort) {
+      try {
+        this.cloudSyncAbort.abort();
+      } catch {}
+      this.cloudSyncAbort = null;
+    }
+  }
+
+  startCloudRealtimeSync(attempt = 0) {
+    this.stopCloudRealtimeSync();
     const token = this.authSession?.accessToken;
-    const apiBase = String(this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id").replace(/\/+$/, "");
+    const apiBase = String(
+      this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
+    ).replace(/\/+$/, "");
+    if (!token || typeof fetch !== "function") return;
+
+    const controller = new AbortController();
+    this.cloudSyncAbort = controller;
+
+    (async () => {
+      try {
+        const response = await fetch(`${apiBase}/api/cloud-config/events`, {
+          method: "GET",
+          headers: {
+            Accept: "text/event-stream",
+            Authorization: `Bearer ${token}`,
+            "X-Sync-Client-Id": this.syncClientId,
+          },
+          signal: controller.signal,
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        let eventName = "message";
+        let dataLines = [];
+
+        while (!controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? "";
+
+          for (const line of lines) {
+            if (line === "") {
+              if (dataLines.length > 0) {
+                const rawData = dataLines.join("\n");
+                try {
+                  const payload = JSON.parse(rawData);
+                  if (eventName === "cloud-config-updated" && payload) {
+                    const eventClientId = payload.client_id || payload.clientId || null;
+                    if (eventClientId && eventClientId === this.syncClientId) {
+                      // Self-echo from our own push — skip
+                    } else {
+                      const activeProduct = normalizeProductKey(this.getProductCode());
+                      const eventProduct = normalizeProductKey(
+                        payload.product_key || payload.productKey || activeProduct
+                      );
+                      if (eventProduct === activeProduct && payload.config && typeof payload.config === "object") {
+                        this.applyCloudBundleToLocal(eventProduct, payload.config, {
+                          reconcileLocal: false,
+                          source: "cloud-sse",
+                        });
+                      }
+                    }
+                  }
+                } catch {}
+              }
+              eventName = "message";
+              dataLines = [];
+            } else if (line.startsWith(":")) {
+              // keepalive comment
+            } else if (line.startsWith("event:")) {
+              eventName = line.slice(6).trim() || "message";
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        console.warn("[LocalConfig] Cloud SSE stream disconnected:", err?.message || err);
+      }
+
+      if (!controller.signal.aborted && this.authSession?.accessToken) {
+        const delay = Math.min(15000, 1500 * Math.pow(2, Math.min(attempt, 4)));
+        this.cloudSyncReconnectTimer = setTimeout(() => {
+          this.startCloudRealtimeSync(attempt + 1);
+        }, delay);
+      }
+    })();
+  }
+
+  async pullCloudConfig(productKeyOverride = null, { reconcileLocal = true } = {}) {
+    const token = this.authSession?.accessToken;
+    const apiBase = String(
+      this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
+    ).replace(/\/+$/, "");
     const productKey = normalizeProductKey(productKeyOverride || this.getProductCode());
     if (!token || !productKey || productKey === PRODUCT_KEYS.UNKNOWN) {
       return { synced: false, reason: "NO_AUTH_OR_PRODUCT" };
     }
 
     const response = await axios.get(`${apiBase}/api/cloud-config/${encodeURIComponent(productKey)}`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Sync-Client-Id": this.syncClientId,
+      },
       timeout: 8000,
     });
-    const cloud = response?.data?.data?.config;
-    if (!cloud || typeof cloud !== "object" || Object.keys(cloud).length === 0) {
+    const cloud = response?.data?.data?.config || {};
+    const cloudHasKeys = cloud && typeof cloud === "object" && Object.keys(cloud).length > 0;
+
+    if (!cloudHasKeys) {
+      if (reconcileLocal) {
+        // Cloud empty: push existing local config (e.g. gifts already set in Electron) up to cloud
+        const pushRes = await this.pushCloudConfig(productKey).catch(() => null);
+        return { synced: Boolean(pushRes?.synced), pushedInitial: Boolean(pushRes?.synced), productKey };
+      }
       return { synced: false, reason: "EMPTY_CLOUD_CONFIG", productKey };
     }
 
-    // Merge cloud General settings into local config (never overwrite local GTA_PATH!)
-    if (cloud.general && typeof cloud.general === "object") {
-      const localCfg = this.getConfig();
-      const safeGeneral = { ...cloud.general };
-      delete safeGeneral.GTA_PATH;
-      localCfg.General = { ...(localCfg.General || {}), ...safeGeneral };
-      this.writeJSON(this.configPath, localCfg);
+    const { appliedSections, missingLocalSections } = this.applyCloudBundleToLocal(productKey, cloud, {
+      reconcileLocal,
+      source: "cloud-pull",
+    });
+
+    if (reconcileLocal && missingLocalSections.length > 0) {
+      // Backfill any sections present locally (such as 9 configured gifts) that Cloud didn't have yet
+      this.pushCloudConfig(productKey).catch((err) => {
+        console.warn("[LocalConfig] Cloud initial backfill warning:", err?.message || err);
+      });
     }
 
-    // Merge cloud Gift mappings onto local gifts.json while preserving local gift icons
-    if (Array.isArray(cloud.gifts) && cloud.gifts.length > 0) {
-      const localGifts = this.readJSON(this.giftsPath, []);
-      if (Array.isArray(localGifts) && localGifts.length > 0) {
-        const cloudById = new Map(cloud.gifts.map((g) => [String(g.id), g]));
-        const merged = localGifts.map((lg) => {
-          const cg = cloudById.get(String(lg.id));
-          if (!cg) return lg;
-          return {
-            ...lg,
-            run_effect: cg.run_effect ?? lg.run_effect,
-            custom_label: cg.custom_label ?? lg.custom_label,
-            duration: cg.duration ?? lg.duration,
-            repeat_count: cg.repeat_count ?? lg.repeat_count,
-            run_count: cg.run_count ?? lg.run_count,
-            ...(Array.isArray(cg.run_combo) ? { run_combo: cg.run_combo } : {}),
-          };
-        });
-        this.writeJSON(this.giftsPath, merged);
-      } else {
-        this.writeJSON(this.giftsPath, cloud.gifts);
-      }
-    }
-
-    return { synced: true, productKey, updatedAt: response?.data?.data?.updated_at || null };
+    return {
+      synced: true,
+      productKey,
+      appliedSections,
+      missingLocalSections,
+      updatedAt: response?.data?.data?.updated_at || null,
+    };
   }
 
   async pushCloudConfig(productKeyOverride = null) {
     const token = this.authSession?.accessToken;
-    const apiBase = String(this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id").replace(/\/+$/, "");
+    const apiBase = String(
+      this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
+    ).replace(/\/+$/, "");
     const productKey = normalizeProductKey(productKeyOverride || this.getProductCode());
     if (!token || !productKey || productKey === PRODUCT_KEYS.UNKNOWN) {
       return { synced: false, reason: "NO_AUTH_OR_PRODUCT" };
     }
 
-    const localCfg = this.getConfig();
-    const generalCopy = { ...(localCfg.General || {}) };
-    delete generalCopy.GTA_PATH;
-    const localGifts = this.readJSON(this.giftsPath, []);
-    const compactGifts = Array.isArray(localGifts)
-      ? localGifts.map((g) => ({
-          id: g.id,
-          name: g.name,
-          diamond_count: g.diamond_count,
-          run_effect: g.run_effect,
-          custom_label: g.custom_label || "",
-          duration: Number(g.duration || 0),
-          repeat_count: Number(g.repeat_count || g.run_count || 1),
-          ...(Array.isArray(g.run_combo) && g.run_combo.length > 0 ? { run_combo: g.run_combo } : {}),
-        }))
-      : [];
-
+    const snapshot = this.buildCloudSnapshot(productKey);
     const response = await axios.put(
       `${apiBase}/api/cloud-config/${encodeURIComponent(productKey)}`,
-      { general: generalCopy, gifts: compactGifts },
-      { headers: { Authorization: `Bearer ${token}` }, timeout: 8000 }
+      snapshot,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "X-Sync-Client-Id": this.syncClientId,
+          "X-Sync-Source": "electron",
+        },
+        timeout: 8000,
+      }
     );
     return { synced: true, productKey, updatedAt: response?.data?.data?.updated_at || null };
   }
@@ -5603,6 +6195,12 @@ export class LocalConfigHandler {
     this.emitUpdate("gifts", { source: "switch-product", gifts: this.getGiftList(false), product: newProduct });
     this.emitUpdate("goal", { source: "switch-product", product: newProduct });
     this.emitUpdate("spinwheel", { source: "switch-product", product: newProduct });
+
+    if (this.authSession?.accessToken) {
+      this.pullCloudConfig(newProduct, { reconcileLocal: true }).catch((err) => {
+        console.warn("[LocalConfig] Product switch cloud pull skipped:", err?.message || err);
+      });
+    }
 
     return {
       status: "success",
