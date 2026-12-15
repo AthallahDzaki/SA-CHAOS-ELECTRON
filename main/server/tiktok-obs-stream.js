@@ -6,16 +6,20 @@ import {
   getConnectTicketPublicKey,
   normalizeTikTokTarget,
 } from "./connect-ticket-verifier.js";
+import { TikTokAuthSessionManager } from "./tiktok-auth-session.js";
 
 let electron = null;
 try {
   electron = await import("electron");
 } catch {}
-const BrowserWindow = electron?.BrowserWindow || electron?.default?.BrowserWindow || null;
 const session = electron?.session || electron?.default?.session || null;
 
 export const OBS_STREAM_ADDON_KEY = "SA-CHAOS-OBS-KEY";
-const TIKTOK_PARTITION = "persist:sa-chaos-tiktok-beta";
+// Dedicated isolated partition for the streamer's MAIN LIVE-capable TikTok account.
+// Intentionally separate from the Reader/Connector partition (`persist:sa-chaos-tiktok-beta`),
+// which streamers often sign in with a secondary/burner account to read chat & gifts.
+export const TIKTOK_OBS_PARTITION = "persist:sa-chaos-tiktok-obs-live";
+const TIKTOK_PARTITION = TIKTOK_OBS_PARTITION;
 const TIKTOK_HOME_URL = "https://www.tiktok.com/";
 const ROOM_CREATE_URL =
   "https://webcast.tiktok.com/webcast/room/create/?aid=8311&device_platform=web_pc&app_language=en-US&webcast_language=en-US&version_code=180800";
@@ -430,8 +434,23 @@ export class TikTokObsStreamService {
     this.partition = options.partition || TIKTOK_PARTITION;
     this.fetchImpl = options.fetchImpl || fetch;
     this.catalogPath =
-      options.catalogPath ||
-      (APP_DATA_ROOT ? path.join(APP_DATA_ROOT, "tiktok-obs-catalog.json") : null);
+      options.catalogPath !== undefined
+        ? options.catalogPath
+        : APP_DATA_ROOT
+          ? path.join(APP_DATA_ROOT, "tiktok-obs-catalog.json")
+          : null;
+    this.authManager =
+      options.authManager ||
+      new TikTokAuthSessionManager({
+        partition: this.partition,
+        storagePath:
+          options.sessionStoragePath !== undefined
+            ? options.sessionStoragePath
+            : APP_DATA_ROOT
+              ? path.join(APP_DATA_ROOT, "tiktok-obs-live-session.json")
+              : null,
+        windowTitle: "TikTok LIVE Broadcast Login — Masuk ke Akun Utama (Wajib Akses LIVE)",
+      });
     this.activeRoom = null;
     this.catalog = this._loadCatalogFromDisk();
   }
@@ -465,27 +484,69 @@ export class TikTokObsStreamService {
   }
 
   async _getTikTokCookieHeader() {
-    if (!session || typeof session.fromPartition !== "function") {
-      return { hasSession: false, cookieHeader: "" };
-    }
-    try {
-      const partSess = session.fromPartition(this.partition);
-      const cookies = await partSess.cookies.get({ domain: ".tiktok.com" });
-      const seen = new Map();
-      for (const c of cookies) {
-        if (c?.name && c?.value !== undefined) {
-          seen.set(c.name, c.value);
+    const seen = new Map();
+
+    // 1. Seed from persisted encrypted broadcast session (works immediately after restart)
+    if (this.authManager && typeof this.authManager.getCookies === "function") {
+      try {
+        const savedCookies = this.authManager.getCookies();
+        for (const [k, v] of Object.entries(savedCookies || {})) {
+          if (k && v) seen.set(k, String(v));
         }
-      }
-      const hasSession =
-        seen.has("sessionid") && String(seen.get("sessionid") || "").length > 8;
-      const cookieHeader = Array.from(seen.entries())
-        .map(([k, v]) => `${k}=${v}`)
-        .join("; ");
-      return { hasSession, cookieHeader };
-    } catch {
-      return { hasSession: false, cookieHeader: "" };
+      } catch {}
     }
+
+    // 2. Overlay freshest cookies from Electron's dedicated OBS broadcast partition
+    if (session && typeof session.fromPartition === "function") {
+      try {
+        const partSess = session.fromPartition(this.partition);
+        const cookies = await partSess.cookies.get({ domain: ".tiktok.com" });
+        for (const c of cookies) {
+          if (c?.name && c?.value !== undefined) {
+            seen.set(c.name, c.value);
+          }
+        }
+      } catch {}
+    }
+
+    const hasSession =
+      seen.has("sessionid") && String(seen.get("sessionid") || "").length > 8;
+    const cookieHeader = Array.from(seen.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+    return { hasSession, cookieHeader };
+  }
+
+  async loginBroadcastAccount(parentWindow = null) {
+    if (!this.authManager) {
+      return { status: "error", message: "OBS Broadcast Auth Manager unavailable." };
+    }
+    const result = await this.authManager.openLoginWindow(parentWindow);
+    return {
+      ...result,
+      broadcastAccount: this.getBroadcastAccountStatus(),
+    };
+  }
+
+  async logoutBroadcastAccount() {
+    if (this.authManager) {
+      await this.authManager.clearSession();
+    }
+    this.activeRoom = null;
+    return {
+      status: "success",
+      broadcastAccount: this.getBroadcastAccountStatus(),
+    };
+  }
+
+  getBroadcastAccountStatus() {
+    const authenticated = Boolean(this.authManager?.isAuthenticated?.());
+    const connectedAs = authenticated ? this.authManager.getConnectedAs() : null;
+    return {
+      authenticated,
+      connectedAs,
+      partition: this.partition,
+    };
   }
 
   async fetchCatalog() {
@@ -632,6 +693,7 @@ export class TikTokObsStreamService {
   getStatus() {
     return {
       activeRoom: this.activeRoom,
+      broadcastAccount: this.getBroadcastAccountStatus(),
       catalog: {
         topicsCount: this.catalog.topics.length,
         gamesCount: this.catalog.games.length,

@@ -4294,6 +4294,9 @@ export class LocalConfigHandler {
     // ─── PAID ADD-ON: TikTok OBS Stream Key (Server Ed25519 Ticket Enforced) ───
     router.get("/obs-stream/status", async (_req, res) => {
       try {
+        if (globalTikTokObsStreamService.authManager && !globalTikTokObsStreamService.authManager.isAuthenticated()) {
+          await globalTikTokObsStreamService.authManager.restoreSession().catch(() => {});
+        }
         const current = globalTikTokObsStreamService.getStatus();
         if (current.catalog.topicsCount === 0 && current.catalog.gamesCount === 0) {
           await globalTikTokObsStreamService.fetchCatalog().catch(() => {});
@@ -4303,6 +4306,34 @@ export class LocalConfigHandler {
         status: "success",
         data: globalTikTokObsStreamService.getStatus(),
       });
+    });
+
+    router.post("/obs-stream/login", async (_req, res) => {
+      try {
+        const result = await globalTikTokObsStreamService.loginBroadcastAccount(
+          global.mainWindowInstance
+        );
+        return res.json(result);
+      } catch (err) {
+        return res.status(500).json({
+          status: "error",
+          code: "OBS_LOGIN_FAILED",
+          message: err?.message || "Failed to open TikTok LIVE Broadcast login window.",
+        });
+      }
+    });
+
+    router.post("/obs-stream/logout", async (_req, res) => {
+      try {
+        const result = await globalTikTokObsStreamService.logoutBroadcastAccount();
+        return res.json(result);
+      } catch (err) {
+        return res.status(500).json({
+          status: "error",
+          code: "OBS_LOGOUT_FAILED",
+          message: err?.message || "Failed to log out TikTok LIVE Broadcast account.",
+        });
+      }
     });
 
     router.post("/obs-stream/catalog", async (_req, res) => {
@@ -4416,6 +4447,8 @@ export class LocalConfigHandler {
       "/config/handle-tiktok-config",
       "/config/tiktok/capture-cookies",
       "/config/obs-stream/status",
+      "/config/obs-stream/login",
+      "/config/obs-stream/logout",
       "/config/obs-stream/catalog",
       "/config/obs-stream/create",
       "/config/obs-stream/end",

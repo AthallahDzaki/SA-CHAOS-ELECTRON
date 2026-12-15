@@ -32,6 +32,8 @@ export class TikTokAuthSessionManager {
   constructor(options = {}) {
     this.partition = options.partition || PARTITION_NAME;
     this.userAgent = options.userAgent || DESKTOP_USER_AGENT;
+    this.windowTitle =
+      options.windowTitle || "TikTok Login (Public Beta) — Masuk ke Akun TikTok Anda";
     this._storagePath =
       options.storagePath !== undefined
         ? options.storagePath
@@ -274,7 +276,7 @@ export class TikTokAuthSessionManager {
         height: 750,
         parent: parentWindow || global.mainWindowInstance || undefined,
         modal: false,
-        title: "TikTok Login (Public Beta) — Masuk ke Akun TikTok Anda",
+        title: this.windowTitle,
         autoHideMenuBar: true,
         webPreferences: {
           partition: this.partition,
