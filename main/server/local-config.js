@@ -3792,22 +3792,45 @@ export class LocalConfigHandler {
     });
 
     router.post("/update-gifts", async (req, res) => {
-      let username = String(req.body["username"] || "").trim().replace(/^@+/, "");
+      let username = String(
+        req.body["username"] ||
+          this.authSession?.tiktok_username ||
+          (typeof global !== "undefined" ? global.tokenOwner : "") ||
+          ""
+      )
+        .trim()
+        .replace(/^@+/, "")
+        .toLowerCase();
       const apiBaseUrl = String(
         this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
       ).replace(/\/+$/, "");
 
       let giftData = [];
       let sourceUsed = "sa-chaos-api";
+      let giftScope = "global";
+      let resolvedRoomId = null;
+      let resolvedUsername = username || null;
+      let fallbackReason = null;
 
-      // Primary: Self-hosted SA-CHAOS API (/api/gifts) — direct TikTok Webcast catalog, works offline/without username
+      // Primary: Self-hosted SA-CHAOS API (/api/gifts) — per-user room_id resolution (unsigned-first, signed fallback, global fallback)
       try {
-        const primaryRes = await axios.get(`${apiBaseUrl}/api/gifts?refresh=true`, {
-          timeout: 12000,
-          headers: { "User-Agent": OFFICIAL_USER_AGENT },
+        const qs = new URLSearchParams({ refresh: "true" });
+        if (username) qs.set("username", username);
+        const headers = { "User-Agent": OFFICIAL_USER_AGENT };
+        if (this.authSession?.accessToken) {
+          headers.Authorization = `Bearer ${this.authSession.accessToken}`;
+        }
+        const primaryRes = await axios.get(`${apiBaseUrl}/api/gifts?${qs.toString()}`, {
+          timeout: 15000,
+          headers,
         });
-        const list = primaryRes.data?.data?.gifts;
+        const payload = primaryRes.data?.data || {};
+        const list = payload.gifts;
         if (Array.isArray(list) && list.length > 0) {
+          giftScope = payload.scope || "global";
+          resolvedRoomId = payload.room_id || null;
+          resolvedUsername = payload.username || username || null;
+          fallbackReason = payload.fallback_reason || null;
           giftData = list.map((item) => ({
             gift_id: item.gift_id ?? item.id,
             name: item.name,
@@ -3824,7 +3847,8 @@ export class LocalConfigHandler {
         if (!username) {
           return res.status(502).json({
             status: "error",
-            message: "Gagal mengambil daftar gift dari server SA-CHAOS. Coba lagi atau masukkan username untuk fallback.",
+            code: "GIFT_CATALOG_UNAVAILABLE",
+            message: "Failed to fetch gift catalog from SA-CHAOS API.",
           });
         }
         try {
@@ -3834,10 +3858,13 @@ export class LocalConfigHandler {
           );
           giftData = Array.isArray(fallbackRes.data?.data) ? fallbackRes.data.data : [];
           sourceUsed = "indofinity-fallback";
+          giftScope = "room";
         } catch {
-          return res
-            .status(502)
-            .json({ status: "error", message: "Failed to fetch gifts from SA-CHAOS API and fallback source." });
+          return res.status(502).json({
+            status: "error",
+            code: "GIFT_CATALOG_UNAVAILABLE",
+            message: "Failed to fetch gifts from SA-CHAOS API and fallback source.",
+          });
         }
       }
       let currentGifts = this.readJSON(this.giftsPath, []);
@@ -3941,6 +3968,11 @@ export class LocalConfigHandler {
       return res.json({
         status: "success",
         source: sourceUsed,
+        scope: giftScope,
+        username: resolvedUsername,
+        room_id: resolvedRoomId,
+        fallback_reason: fallbackReason,
+        count: nextGifts.length,
         message: `Gifts updated successfully (${sourceUsed}). ${addedGiftCount} gifts added, ${removedGiftCount} gifts removed.`,
         new_gifts: nextGifts,
       });
