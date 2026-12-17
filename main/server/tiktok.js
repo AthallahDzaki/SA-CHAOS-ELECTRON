@@ -2214,7 +2214,7 @@ class TikTokHandler {
             options.eulerApiInstance = createCustomSignerApiClient({
                 signerTokenManager: this.providerManager.signerTokenManager,
                 authSessionManager: this.providerManager.authSessionManager,
-                signerBaseUrl: "https://signer.sa-chaos.id",
+                signerBaseUrl: this.providerManager.customConnector?.signerBaseUrl || "https://signer.sa-chaos.id",
             });
         }
 

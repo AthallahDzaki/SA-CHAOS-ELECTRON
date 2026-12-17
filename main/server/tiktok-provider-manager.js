@@ -29,6 +29,13 @@ import { TikTokLiveMonitor } from "./tiktok-live-monitor.js";
 import { CustomTikTokConnector } from "./custom-tiktok-connector.js";
 import { GeneralConfig, writeJson, APP_DATA_ROOT } from "./shared.js";
 import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
+import {
+  getSigningServersMap,
+  getSigningServersList,
+  getDefaultSigningServerId,
+  resolveSigningServer,
+  refreshSigningServers,
+} from "./signing-servers-registry.js";
 import path from "path";
 
 const NON_FALLBACK_ERROR_CODES = new Set([
@@ -52,6 +59,8 @@ export class TikTokProviderManager {
     this.handler = options.handler || null; // Reference to TikTokHandler (tiktok.js)
     this.activeProvider = options.initialProvider || DEFAULT_PROVIDER;
     this.connectTicketEnforcer = options.connectTicketEnforcer || requestAndVerifyConnectTicket;
+    this.apiBaseUrl = options.apiBaseUrl || "";
+    this.autoRefreshSigningServers = options.autoRefreshSigningServers !== false;
 
     this.autoFallbackEnabled =
       options.autoFallbackEnabled !== undefined
@@ -77,11 +86,12 @@ export class TikTokProviderManager {
       onStatusChanged: () => this._emitStatusUpdate(),
     });
 
-    const savedServer = GeneralConfig?.Tiktok?.SigningServer || DEFAULT_SIGNING_SERVER;
+    const savedServer = GeneralConfig?.Tiktok?.SigningServer || getDefaultSigningServerId();
+    const resolvedInitial = resolveSigningServer(savedServer);
     this.customConnector = new CustomTikTokConnector({
       signerTokenManager: this.signerTokenManager,
       authSessionManager: this.authSessionManager,
-      signerServer: SIGNING_SERVERS[savedServer] ? savedServer : DEFAULT_SIGNING_SERVER,
+      signerServer: resolvedInitial.id,
       onEvent: (event) => this._handleCustomLiveEvent(event),
       onStreamEnd: () => {
         this.liveMonitor.handleLiveEnded();
@@ -216,8 +226,14 @@ export class TikTokProviderManager {
       await this.authSessionManager.restoreSession();
     }
 
-    if (GeneralConfig?.Tiktok?.SigningServer && SIGNING_SERVERS[GeneralConfig.Tiktok.SigningServer]) {
-      this.customConnector.setSignerServer(GeneralConfig.Tiktok.SigningServer);
+    if (GeneralConfig?.Tiktok?.SigningServer) {
+      const resolved = resolveSigningServer(GeneralConfig.Tiktok.SigningServer);
+      this.customConnector.setSignerServer(resolved.id);
+    }
+
+    // Refresh remote signing server list in the background (non-blocking)
+    if (this.autoRefreshSigningServers) {
+      this.refreshSigningServers({ force: false }).catch(() => {});
     }
 
     if (GeneralConfig?.Tiktok?.AutoFallbackIndofinity !== undefined) {
@@ -256,9 +272,41 @@ export class TikTokProviderManager {
     ).replace(/^@+/, "").trim();
   }
 
+  async refreshSigningServers(options = {}) {
+    const apiBaseUrl =
+      options.apiBaseUrl ||
+      this.apiBaseUrl ||
+      global.saChaosAuthSession?.apiBaseUrl ||
+      process.env.SA_CHAOS_API_URL ||
+      "https://api.sa-chaos.id";
+
+    const result = await refreshSigningServers({
+      apiBaseUrl,
+      force: Boolean(options.force),
+      timeoutMs: options.timeoutMs || 3000,
+      fetchFn: options.fetchFn,
+      persist: options.persist !== false,
+    });
+
+    const preferredId = GeneralConfig?.Tiktok?.SigningServer || this.customConnector.signerServer;
+    const resolved = resolveSigningServer(preferredId);
+    const changed =
+      this.customConnector.signerServer !== resolved.id ||
+      this.customConnector.signerBaseUrl !== resolved.url ||
+      this.customConnector.signerServerName !== resolved.name;
+
+    if (changed) {
+      this.customConnector.setSignerServer(resolved.id);
+    }
+    if (!result.cached || changed) {
+      this._emitStatusUpdate();
+    }
+    return result;
+  }
+
   setSigningServer(serverId, { saveConfig = true } = {}) {
-    const clean = String(serverId || "").trim();
-    const target = SIGNING_SERVERS[clean];
+    const clean = String(serverId || "").trim().toLowerCase();
+    const target = getSigningServersMap()[clean];
     if (!target || target.status !== "active") {
       return { ok: false, message: `Signing server "${clean}" tidak tersedia atau belum aktif.` };
     }
@@ -341,8 +389,8 @@ export class TikTokProviderManager {
     const licenseOwner = this.getLicenseOwner();
     const connectedAs = this.authSessionManager.getConnectedAs();
     const isCustom = this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA;
-    const serverId = this.customConnector.signerServer || DEFAULT_SIGNING_SERVER;
-    const serverObj = SIGNING_SERVERS[serverId] || SIGNING_SERVERS.los_santos;
+    const serverId = this.customConnector.signerServer || getDefaultSigningServerId();
+    const serverObj = resolveSigningServer(serverId);
 
     const sharedSignerMeta = {
       defaultProvider: DEFAULT_PROVIDER,
@@ -350,12 +398,7 @@ export class TikTokProviderManager {
       signingServer: serverObj.name,
       signingServerId: serverObj.id,
       signingServerUrl: serverObj.url,
-      availableSigningServers: Object.values(SIGNING_SERVERS).map((s) => ({
-        id: s.id,
-        name: s.name,
-        url: s.url,
-        status: s.status,
-      })),
+      availableSigningServers: getSigningServersList(),
       autoFallbackEnabled: this.autoFallbackEnabled,
       fallbackActive: this.fallbackActive,
       fallbackReason: this.fallbackReason,

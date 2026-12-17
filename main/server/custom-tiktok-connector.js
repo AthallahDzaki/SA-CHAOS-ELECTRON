@@ -12,6 +12,11 @@ import {
   DEFAULT_SIGNING_SERVER,
   TikTokConnectorError,
 } from "./tiktok-constants.js";
+import {
+  getSigningServersMap,
+  getDefaultSigningServerId,
+  resolveSigningServer,
+} from "./signing-servers-registry.js";
 
 export { SIGNING_SERVERS, DEFAULT_SIGNING_SERVER };
 
@@ -243,8 +248,8 @@ export class CustomTikTokConnector {
     this.signerTokenManager = options.signerTokenManager;
     this.authSessionManager = options.authSessionManager;
 
-    this.signerServer = options.signerServer || DEFAULT_SIGNING_SERVER;
-    const resolvedServer = SIGNING_SERVERS[this.signerServer] || SIGNING_SERVERS.los_santos;
+    const resolvedServer = resolveSigningServer(options.signerServer || getDefaultSigningServerId());
+    this.signerServer = resolvedServer.id;
     this.signerBaseUrl = options.signerBaseUrl || resolvedServer.url;
     this.signerServerName = resolvedServer.name;
 
@@ -280,10 +285,12 @@ export class CustomTikTokConnector {
   }
 
   setSignerServer(serverId) {
-    if (SIGNING_SERVERS[serverId]) {
-      this.signerServer = serverId;
-      this.signerBaseUrl = SIGNING_SERVERS[serverId].url;
-      this.signerServerName = SIGNING_SERVERS[serverId].name;
+    const clean = String(serverId || "").trim().toLowerCase();
+    const servers = getSigningServersMap();
+    if (servers[clean]) {
+      this.signerServer = clean;
+      this.signerBaseUrl = servers[clean].url;
+      this.signerServerName = servers[clean].name;
     }
   }
 

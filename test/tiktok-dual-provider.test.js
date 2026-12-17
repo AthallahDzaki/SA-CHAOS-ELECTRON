@@ -37,6 +37,12 @@ import {
   normalizeTikTokEvent,
 } from "../main/server/custom-tiktok-connector.js";
 import { TikTokProviderManager } from "../main/server/tiktok-provider-manager.js";
+import {
+  isAllowedSignerUrl,
+  refreshSigningServers,
+  resetSigningServersRegistry,
+  getSigningServersList,
+} from "../main/server/signing-servers-registry.js";
 
 // Helper to create mock JWT string with arbitrary payload
 function createMockJwt(payload) {
@@ -700,4 +706,79 @@ test("J. Legacy V1 Token Mode: validated V1 token works without V2 JWT while pre
   delete global.legacyV1TokenSession;
   delete global.saChaosAuthSession;
   manager.dispose();
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite K: Dynamic Remote Signing Server Registry (api.sa-chaos.id)
+// ─────────────────────────────────────────────────────────────────────────────
+test("K. Remote Signing Servers: fetches from api.sa-chaos.id, enforces domain allowlist, supports switching & offline fallback", async () => {
+  resetSigningServersRegistry();
+
+  assert.equal(isAllowedSignerUrl("https://signer3.sa-chaos.id"), true);
+  assert.equal(isAllowedSignerUrl("https://signer.sa-chaos.my.id"), true);
+  assert.equal(isAllowedSignerUrl("http://signer.sa-chaos.id"), false, "Must enforce HTTPS");
+  assert.equal(isAllowedSignerUrl("https://evil.example.com"), false, "Must reject foreign domains");
+  assert.equal(isAllowedSignerUrl("https://sa-chaos.id.evil.com"), false, "Must reject spoofed suffixes");
+
+  const mockFetch = async (url) => {
+    assert.equal(url, "https://api.sa-chaos.id/api/live/signing-servers");
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          default_server: "los_santos",
+          servers: [
+            { id: "los_santos", name: "Los Santos Server", url: "https://signer.sa-chaos.id", status: "active" },
+            { id: "las_venturas", name: "Las Venturas Server", url: "https://signer3.sa-chaos.id/", status: "active" },
+            { id: "rogue_node", name: "Rogue", url: "https://rogue.evil.net", status: "active" },
+            { id: "maint_node", name: "Maintenance Node", url: "https://signer4.sa-chaos.id", status: "maintenance" },
+          ],
+        },
+      }),
+    };
+  };
+
+  const res = await refreshSigningServers({
+    apiBaseUrl: "https://api.sa-chaos.id",
+    force: true,
+    fetchFn: mockFetch,
+    persist: false,
+  });
+
+  assert.equal(res.ok, true);
+  const ids = getSigningServersList().map((s) => s.id);
+  assert.deepEqual(ids, ["los_santos", "las_venturas", "maint_node"], "Rogue domain must be filtered out");
+
+  const manager = new TikTokProviderManager({
+    connectTicketEnforcer: allowAllTickets,
+    autoRefreshSigningServers: false,
+  });
+
+  // Switch to newly fetched active server
+  const switchOk = manager.setSigningServer("las_venturas", { saveConfig: false });
+  assert.equal(switchOk.ok, true);
+  assert.equal(switchOk.signingServerUrl, "https://signer3.sa-chaos.id");
+  assert.equal(manager.customConnector.signerBaseUrl, "https://signer3.sa-chaos.id");
+  assert.equal(manager.getStatus().signingServerId, "las_venturas");
+
+  // Reject maintenance server
+  const switchMaint = manager.setSigningServer("maint_node", { saveConfig: false });
+  assert.equal(switchMaint.ok, false);
+
+  // Offline fetch fails gracefully while keeping existing servers
+  const failRes = await refreshSigningServers({
+    apiBaseUrl: "https://api.sa-chaos.id",
+    force: true,
+    fetchFn: async () => {
+      throw new Error("Network down");
+    },
+    persist: false,
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(getSigningServersList().length, 3, "Existing registry preserved on offline error");
+
+  manager.dispose();
+  resetSigningServersRegistry();
 });

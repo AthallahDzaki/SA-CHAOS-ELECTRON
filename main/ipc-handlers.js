@@ -6,6 +6,7 @@ import { captureTikTokCookies } from './server/tiktok-cookie.js';
 import { globalTikTokAuthManager } from './server/tiktok-auth-session.js';
 import { resolveUpdateChannel, checkAndSyncDesktopApp } from './server/updater.js';
 import { GeneralConfig, writeJson, APP_DATA_ROOT } from './server/shared.js';
+import { refreshSigningServers, getSigningServersList, resolveSigningServer } from './server/signing-servers-registry.js';
 import {
   getGlobalP2PStatus,
   updateGlobalP2PConfig,
@@ -154,8 +155,11 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
   ipcMain.handle('tiktok:get-provider-status', async () => {
     try {
       if (global.TikTokProviderManager) {
+        await global.TikTokProviderManager.refreshSigningServers({ timeoutMs: 2500 }).catch(() => {});
         return { status: 'success', data: global.TikTokProviderManager.getStatus() };
       }
+      await refreshSigningServers({ timeoutMs: 2500 }).catch(() => {});
+      const srv = resolveSigningServer();
       return {
         status: 'success',
         data: {
@@ -163,6 +167,10 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
           defaultProvider: 'custom_beta',
           fallbackProvider: 'indofinity',
           channel: 'SA-CHAOS Signer (Default)',
+          signingServer: srv.name,
+          signingServerId: srv.id,
+          signingServerUrl: srv.url,
+          availableSigningServers: getSigningServersList(),
           autoFallbackEnabled: true,
           fallbackActive: false,
         },
