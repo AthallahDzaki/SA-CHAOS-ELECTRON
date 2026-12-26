@@ -1203,14 +1203,18 @@ setup(
         f.write(
             f"""import argparse, asyncio, base64, collections, ctypes, ctypes.wintypes
 import hashlib, hmac, json, os, random, re, struct, subprocess, sys, threading, time, traceback
+
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--sa-chaos-attest":
+    import _sidecar_guard
+    _sub = sys.argv[2]
+    _hw = sys.argv[3] if len(sys.argv) >= 4 else ""
+    sys.stdout.write(json.dumps(_sidecar_guard.compute_attestation(_sub, _hw)) + "\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
 import {imports_line}
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--sa-chaos-attest":
-        _sub = sys.argv[2]
-        _hw = sys.argv[3] if len(sys.argv) >= 4 else ""
-        print(json.dumps(__import__("_sidecar_guard").compute_attestation(_sub, _hw)))
-        sys.exit(0)
     {entry_mod}.main()
 """
         )
