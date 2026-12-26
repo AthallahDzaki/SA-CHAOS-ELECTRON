@@ -1,6 +1,7 @@
 import { spawn, execFile } from "child_process";
 import crypto from "crypto";
 import fs from "fs";
+import net from "net";
 import path from "path";
 import { EventEmitter } from "events";
 import WebSocket from "ws";
@@ -11,6 +12,7 @@ import {
   isActionAllowedForProduct,
 } from "./pesRegistry.js";
 import { pesLicenseService } from "./pesLicenseService.js";
+import { fetchSidecarRuntime, FATAL_LICENSE_CODES } from "./pesPayloadService.js";
 
 export const PES_DOWNLOAD_ENDPOINT =
   process.env.PES_DOWNLOAD_ENDPOINT || "https://updater.sa-chaos.my.id/pes/download.php";
@@ -28,6 +30,8 @@ export const PES_WS_URL = "ws://127.0.0.1:8765";
 const WS_RECONNECT_DELAY_MS = 1750;
 const STATUS_POLL_INTERVAL_MS = 1000;
 const SWITCH_COOLDOWN_MS = 500;
+const LICENSE_RECHECK_INTERVAL_MS = 15 * 60 * 1000; // Re-verify with verify.php every 15 min
+const UNAUTHORIZED_RECHECK_COOLDOWN_MS = 60 * 1000; // Min gap between ticket refreshes forced by the sidecar
 const MAX_LOG_ENTRIES = 120;
 
 const PES_ENGINE_CONFIG_PATH = path.join(APP_DATA_ROOT, "pes-engine-config.json");
@@ -63,6 +67,9 @@ class PesEngineService extends EventEmitter {
     this.shouldMaintainWs = false;
     this.reconnectTimer = null;
     this.statusPollTimer = null;
+    this.licenseRecheckTimer = null;
+    this._wsAuthToken = "";
+    this._lastUnauthorizedRecheckAt = 0;
 
     this.lastStatus = null;
     this.activeTimers = [];
@@ -104,6 +111,40 @@ class PesEngineService extends EventEmitter {
     } catch {
       return "";
     }
+  }
+
+  /**
+   * Probes a compiled v2 sidecar binary for its capability string and fresh
+   * HMAC-SHA256 attestation (`--sa-chaos-attest <sub> <hwid>`).
+   * Older v1 sidecar binaries (or Python dev scripts) do not support this flag
+   * and cleanly fall back to null so Electron omits X-SA-Chaos-Guard-Caps.
+   */
+  async _probeGuardAttestation(launch, userSub, hwid) {
+    if (!launch?.command || !userSub || !hwid) return null;
+    if (!String(launch.command).toLowerCase().endsWith(".exe")) return null;
+    return new Promise((resolve) => {
+      execFile(
+        launch.command,
+        ["--sa-chaos-attest", String(userSub), String(hwid)],
+        { cwd: launch.cwd, windowsHide: true, timeout: 3000 },
+        (err, stdout) => {
+          if (err || !stdout) return resolve(null);
+          try {
+            const parsed = JSON.parse(String(stdout).trim());
+            if (!parsed || typeof parsed !== "object" || !parsed.caps) return resolve(null);
+            return resolve({
+              caps: String(parsed.caps).trim(),
+              attest:
+                parsed.attest && parsed.ts
+                  ? { ts: Number(parsed.ts), signature: String(parsed.attest).trim() }
+                  : null,
+            });
+          } catch {
+            return resolve(null);
+          }
+        }
+      );
+    });
   }
 
   async _requestPresignedDownload(productId) {
@@ -363,6 +404,32 @@ class PesEngineService extends EventEmitter {
       this.logs.splice(0, this.logs.length - MAX_LOG_ENTRIES);
     }
     this.emit("log", entry);
+
+    // Mirror sidecar logs into the main app log (logHistory via console.*),
+    // so PES sidecar output shows in the unified "Logs" view instead of only
+    // the PES engine state/endpoint. Prefixed + tagged for easy filtering.
+    try {
+      const prod = this.activeProduct || "";
+      const tag = prod ? `[PES ${String(prod).toUpperCase()}]` : "[PES Sidecar]";
+      const line = `${tag} ${entry.message}`;
+      switch (level) {
+        case "error":
+        case "stderr":
+          console.error(line);
+          break;
+        case "warn":
+          console.warn(line);
+          break;
+        case "info":
+          console.info(line);
+          break;
+        default: // stdout, effect, log, and any other level
+          console.log(line);
+          break;
+      }
+    } catch {
+      // never let logging break the engine
+    }
   }
 
   _emitState() {
@@ -497,28 +564,32 @@ class PesEngineService extends EventEmitter {
           }
         };
 
-        proc.once("exit", finish);
+        // Graceful first (gives the sidecar a chance to restore game-memory hooks).
         try {
           proc.kill("SIGTERM");
         } catch {
           // ignore
         }
 
-        // Force kill tree on Windows if process hasn't exited in 1200ms
-        setTimeout(() => {
-          if (!settled && pid) {
-            if (process.platform === "win32") {
-              execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
-                finish();
-              });
-            } else {
+        if (process.platform === "win32") {
+          // A PyInstaller onefile EXE spawns a child process that SIGTERM on the
+          // bootloader does NOT terminate. Always kill the whole tree by PID so no
+          // orphaned sidecar survives; short grace lets a clean unhook run first.
+          setTimeout(() => {
+            if (!pid) return finish();
+            execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => finish());
+          }, 600);
+        } else {
+          proc.once("exit", finish);
+          setTimeout(() => {
+            if (!settled) {
               try {
                 proc.kill("SIGKILL");
               } catch {}
               finish();
             }
-          }
-        }, 1200);
+          }, 1200);
+        }
       });
 
       if (waitRestoreMs > 0) {
@@ -534,6 +605,33 @@ class PesEngineService extends EventEmitter {
     }
     this._emitState();
     return { ok: true };
+  }
+
+  async _isPortInUse(port = 8765, host = "127.0.0.1", timeoutMs = 400) {
+    return new Promise((resolve) => {
+      const sock = net.createConnection({ port, host });
+      let done = false;
+      const finish = (inUse) => {
+        if (done) return;
+        done = true;
+        try { sock.destroy(); } catch {}
+        resolve(inUse);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once("connect", () => finish(true));
+      sock.once("timeout", () => finish(false));
+      sock.once("error", () => finish(false));
+    });
+  }
+
+  async _waitForPortFree(port = 8765, timeoutMs = 2500) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const busy = await this._isPortInUse(port);
+      if (!busy) return true;
+      await sleep(150);
+    }
+    return !(await this._isPortInUse(port));
   }
 
   async _killOrphanedSidecars() {
@@ -564,6 +662,11 @@ class PesEngineService extends EventEmitter {
       };
     }
 
+    // If already starting the exact same product, share the in-flight promise (prevents duplicate port 8765 spawns)
+    if (this._switchingPromise && this._switchingProduct === productId && !forceRestart) {
+      return this._switchingPromise;
+    }
+
     // Serialize concurrent start/switch calls
     if (this._switchingPromise) {
       await this._switchingPromise.catch(() => {});
@@ -575,6 +678,7 @@ class PesEngineService extends EventEmitter {
       this.activeProduct === productId &&
       ((this.sidecarProcess && !this.sidecarProcess.killed) || this.wsConnected)
     ) {
+      if (!this.wsConnected) this._startWsLoop();
       return {
         ok: true,
         alreadyRunning: true,
@@ -605,11 +709,27 @@ class PesEngineService extends EventEmitter {
         await this.stopSidecar({ disconnectWs: true, waitRestoreMs: SWITCH_COOLDOWN_MS });
       }
       await this._killOrphanedSidecars();
-      await sleep(200);
+      const portFree = await this._waitForPortFree(8765, 2500);
 
       this.activeProduct = productId;
       this.lastStatus = null;
       this.activeTimers = [];
+
+      if (!portFree) {
+        this._pushLog(
+          "warn",
+          `Port 8765 masih digunakan oleh proses lain — menyambungkan langsung ke WebSocket ${PES_WS_URL} tanpa spawn duplikat.`
+        );
+        this._startWsLoop();
+        this._emitState();
+        return {
+          ok: true,
+          reusedExistingPort: true,
+          productId,
+          message: `Terhubung ke sidecar aktif pada ${PES_WS_URL}.`,
+          state: this.getState(),
+        };
+      }
 
       // 3. Locate sidecar — auto-download from CloudHost S3 if not present locally (or check S3 update in packaged mode)
       let launch = this.resolveSidecarLaunch(productId);
@@ -658,12 +778,46 @@ class PesEngineService extends EventEmitter {
         `Spawning ${PES_PRODUCTS[productId].name} sidecar (${launch.mode}): ${launch.filePath}`
       );
 
+      // Online license lease + runtime payload from api.sa-chaos.id. The payload
+      // (offsets/AOB/shellcode) lives only on the server, so a pirated/patched
+      // copy without a valid licensed account has nothing to inject. Fail closed.
+      const runtimeMeta = PES_PRODUCTS[productId];
+      // SHA-256 of the sidecar binary we are about to launch, so the server can
+      // flag an edited/patched/outdated EXE for this account (detection only).
+      const sidecarBinaryPath = launch.filePath || launch.command || "";
+      this._sidecarBinarySha256 = sidecarBinaryPath ? this._fileSha256(sidecarBinaryPath) : "";
+      this._sidecarBinaryName = sidecarBinaryPath ? path.basename(sidecarBinaryPath) : "";
+      const liveHwid = pesLicenseService.getHwidInfo(false)?.hwid || "";
+      const userSub = global.saChaosAuthSession?.user?.id || "";
+      const guardProbe = await this._probeGuardAttestation(launch, userSub, liveHwid);
+      const runtime = await fetchSidecarRuntime({
+        productKey: runtimeMeta?.saChaosKey || productId,
+        hwid: liveHwid,
+        accessToken: global.saChaosAuthSession?.accessToken || "",
+        apiBaseUrl: global.saChaosAuthSession?.apiBaseUrl || "",
+        binarySha256: this._sidecarBinarySha256,
+        binaryName: this._sidecarBinaryName,
+        guardCaps: guardProbe?.caps || "",
+        attest: guardProbe?.attest || null,
+      });
+      if (!runtime.ok) {
+        this.activeProduct = null;
+        const msg = `Tidak bisa mengambil payload runtime dari server (${runtime.code}): ${runtime.message}`;
+        this._pushLog("error", msg);
+        this._emitState();
+        return { ok: false, code: runtime.code, message: runtime.message };
+      }
+
       try {
         const signedTicket = pesLicenseService.getSignedTicket(productId);
+        this._wsAuthToken = crypto.randomBytes(32).toString("hex");
         const childEnv = { ...process.env };
         if (signedTicket) {
           childEnv.SA_CHAOS_TICKET = Buffer.from(JSON.stringify(signedTicket), "utf8").toString("base64");
         }
+        childEnv.SA_CHAOS_LEASE = Buffer.from(runtime.lease, "utf8").toString("base64");
+        childEnv.SA_CHAOS_PRS = Buffer.from(JSON.stringify(runtime.payload), "utf8").toString("base64");
+        childEnv.SA_CHAOS_WS_TOKEN = this._wsAuthToken;
 
         const child = spawn(launch.command, launch.args, {
           cwd: launch.cwd,
@@ -715,8 +869,9 @@ class PesEngineService extends EventEmitter {
         };
       }
 
-      // 4. Start WebSocket auto-reconnect + status polling loop
+      // 4. Start WebSocket auto-reconnect + status polling + 15-min background license re-verification
       this._startWsLoop();
+      this._startLicenseRecheckLoop();
       this._emitState();
 
       return {
@@ -729,8 +884,10 @@ class PesEngineService extends EventEmitter {
       };
     };
 
+    this._switchingProduct = productId;
     this._switchingPromise = run().finally(() => {
       this._switchingPromise = null;
+      this._switchingProduct = null;
     });
     return this._switchingPromise;
   }
@@ -741,9 +898,81 @@ class PesEngineService extends EventEmitter {
     this._connectWs();
   }
 
+  _startLicenseRecheckLoop() {
+    if (this.licenseRecheckTimer) {
+      clearInterval(this.licenseRecheckTimer);
+      this.licenseRecheckTimer = null;
+    }
+    this.licenseRecheckTimer = setInterval(() => this._recheckLicense(), LICENSE_RECHECK_INTERVAL_MS);
+  }
+
+  async _recheckLicense() {
+    if (this._disposed || !this.activeProduct) return;
+    const pid = this.activeProduct;
+    try {
+      const res = await pesLicenseService.verifyProduct(pid);
+      if (res.ok && pesLicenseService.isProductVerified(pid)) {
+        const freshTicket = pesLicenseService.getSignedTicket(pid);
+        if (freshTicket && this.wsConnected) {
+          this._rawSend({ action: "_refresh_ticket", ticket: freshTicket });
+        }
+        // Also refresh the online license lease so the sidecar keeps running,
+        // and fail closed if the account was revoked/expired server-side.
+        try {
+          const meta = PES_PRODUCTS[pid];
+          const rt = await fetchSidecarRuntime({
+            productKey: meta?.saChaosKey || pid,
+            hwid: pesLicenseService.getHwidInfo(false)?.hwid || "",
+            accessToken: global.saChaosAuthSession?.accessToken || "",
+            apiBaseUrl: global.saChaosAuthSession?.apiBaseUrl || "",
+            leaseOnly: true,
+            binarySha256: this._sidecarBinarySha256 || "",
+            binaryName: this._sidecarBinaryName || "",
+          });
+          if (rt.ok && rt.lease && this.wsConnected) {
+            this._rawSend({ action: "_refresh_lease", lease: rt.lease });
+          } else if (!rt.ok && FATAL_LICENSE_CODES.has(String(rt.code || ""))) {
+            this._pushLog(
+              "error",
+              `[LEASE REVOKED: ${rt.code}] ${rt.message || "Lisensi online tidak aktif."} Menghentikan sidecar...`
+            );
+            await this.stopSidecar({ disconnectWs: true, waitRestoreMs: 250 });
+          }
+        } catch {
+          // transient network error — sidecar's own lease-grace window handles it
+        }
+        return;
+      }
+      // Only terminate sidecar on definitive server rejection (not transient network blip)
+      const hardCodes = new Set([
+        "NOT_REGISTERED",
+        "REVOKED",
+        "EXPIRED",
+        "HWID_MISMATCH",
+        "PRODUCT_NOT_ALLOWED",
+        "SIGNATURE_INVALID",
+        "NONCE_MISMATCH",
+        "PRODUCT_MISMATCH",
+      ]);
+      if (hardCodes.has(String(res.code || ""))) {
+        this._pushLog(
+          "error",
+          `[LICENSE RECHECK FAILED: ${res.code}] ${res.message || "Lisensi tidak aktif."} Menghentikan sidecar...`
+        );
+        await this.stopSidecar({ disconnectWs: true, waitRestoreMs: 250 });
+      }
+    } catch {
+      // Ignore transient network errors; sidecar's own 45-min window protects against permanent offline bypass
+    }
+  }
+
   _stopWsLoop() {
     this.shouldMaintainWs = false;
     this._clearTimersOnly();
+    if (this.licenseRecheckTimer) {
+      clearInterval(this.licenseRecheckTimer);
+      this.licenseRecheckTimer = null;
+    }
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
@@ -842,7 +1071,11 @@ class PesEngineService extends EventEmitter {
       return false;
     }
     try {
-      this.ws.send(JSON.stringify(payload));
+      const securedPayload =
+        payload && typeof payload === "object" && this._wsAuthToken
+          ? { ...payload, _auth: this._wsAuthToken }
+          : payload;
+      this.ws.send(JSON.stringify(securedPayload));
       return true;
     } catch {
       return false;
@@ -882,8 +1115,8 @@ class PesEngineService extends EventEmitter {
       return;
     }
 
-    // Broadcast: timers_update
-    if (eventType === "timers_update") {
+    // Broadcast: active_timers (sidecar) / timers_update (legacy name)
+    if (eventType === "active_timers" || eventType === "timers_update") {
       this.activeTimers = this._normalizeTimers(msg.active_timers ?? msg.timers ?? []);
       if (this.lastStatus && typeof this.lastStatus === "object") {
         this.lastStatus = { ...this.lastStatus, active_timers: this.activeTimers };
@@ -899,7 +1132,8 @@ class PesEngineService extends EventEmitter {
         ...msg,
         ts: Date.now(),
       };
-      this._pushLog("info", `Game reload status: ${msg.status || msg.state || msg.message || "update"}`);
+      const reloadText = msg.error || msg.stage || msg.status || msg.state || msg.message || "update";
+      this._pushLog(msg.ok === false ? "error" : "info", `Game reload status: ${reloadText}`);
       this.emit("reload", this.reloadStatus);
       return;
     }
@@ -916,9 +1150,21 @@ class PesEngineService extends EventEmitter {
       return;
     }
 
-    // Generic action reply
-    if (msg.ok === false && msg.message) {
-      this._pushLog("warn", `Sidecar reply: ${msg.message}`);
+    // Sidecar refuses commands while its ticket is stale (e.g. after PC sleep): send a fresh one now
+    // instead of waiting for the next 15-minute recheck. The 1s status poll repeats this reply, so throttle it.
+    if (msg.code === "UNAUTHORIZED") {
+      const now = Date.now();
+      if (now - this._lastUnauthorizedRecheckAt < UNAUTHORIZED_RECHECK_COOLDOWN_MS) return;
+      this._lastUnauthorizedRecheckAt = now;
+      this._pushLog("warn", "Sidecar menolak perintah (UNAUTHORIZED). Memperbarui tiket lisensi...");
+      this._recheckLicense();
+      return;
+    }
+
+    // Generic action reply (the sidecar reports failures in `error`)
+    const failure = msg.message || msg.error;
+    if (msg.ok === false && failure) {
+      this._pushLog("warn", `Sidecar reply: ${msg.action ? `[${msg.action}] ` : ""}${failure}`);
     }
   }
 
@@ -1144,6 +1390,9 @@ class PesEngineService extends EventEmitter {
   async dispose() {
     this._disposed = true;
     await this.stopSidecar({ disconnectWs: true, waitRestoreMs: 0 });
+    // Backstop: guarantee no sidecar process (incl. PyInstaller child procs or any
+    // untracked orphan) survives app shutdown.
+    await this._killOrphanedSidecars();
   }
 }
 
