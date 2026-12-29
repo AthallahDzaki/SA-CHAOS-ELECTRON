@@ -4,6 +4,7 @@ import { TikTokLiveConnection } from "tiktok-live-connector";
 import { SendTheEffect, GenerateRandom, vehicleName, randomNess, getExcludedEffects, isEffectExcluded } from "./random.js";
 import { sendSigned } from "./security.js";
 import { pesEngineService } from "../pes/pesEngineService.js";
+import { pesLicenseService } from "../pes/pesLicenseService.js";
 import { normalizePesProductId, isActionAllowedForProduct } from "../pes/pesRegistry.js";
 import { eVotingMode, ePickedVote, GeneralConfig, readJson, writeJson, APP_DATA_ROOT, OFFICIAL_USER_AGENT } from "./shared.js";
 import fs from "fs";
@@ -14,7 +15,7 @@ import { exclusiveManager } from "./exclusive.js";
 import { initializeGlobalTikTokProviderManager } from "./tiktok-provider-manager.js";
 import { TIKTOK_PROVIDERS } from "./tiktok-constants.js";
 import { createCustomSignerApiClient } from "./custom-tiktok-connector.js";
-import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
+import { requestAndVerifyConnectTicket, evaluateLegacyV1LiveAccess } from "./connect-ticket-verifier.js";
 
 let internal_Config = GeneralConfig.Tiktok;
 export let TikTokGatewayStatus = "Disconnected";
@@ -216,6 +217,7 @@ class TikTokHandler {
         if (internal_Config.Provider === TIKTOK_PROVIDERS.CUSTOM_BETA) {
             this.providerManager.setProvider(TIKTOK_PROVIDERS.CUSTOM_BETA, { saveConfig: false });
         } else {
+            this.providerManager.activeProvider = TIKTOK_PROVIDERS.INDOFINITY;
             this.startIndofinityPolling();
         }
     }
@@ -604,6 +606,8 @@ class TikTokHandler {
                 sendSigned(client, effectPayload);
             } catch (e) {}
         });
+
+        global.featureHub?.sendAngkringanImmune?.(duration, senderName);
 
         // 4. Broadcast status event ke UI / Overlay via SSE
         const broadcastPayload = {
@@ -1051,6 +1055,19 @@ class TikTokHandler {
             .toLowerCase();
 
         if (activePesProduct && rawAction && isActionAllowedForProduct(activePesProduct, rawAction)) {
+            // Enforce TikTok Live Owner Lock: connected Live username must match licensed PES owner
+            const pesLicState = pesLicenseService.getState();
+            const liveUser = String(global.currentLiveUser || this.indofinityStatus?.uniqueId || "").trim();
+            if (liveUser && pesLicState.owner) {
+                const ownerCheck = verifyTokenOwner(pesLicState.owner, liveUser);
+                if (!ownerCheck.match) {
+                    console.warn(
+                        `[PES OWNER LOCK] Efek [${rawAction}] diblokir: akun TikTok Live (@${liveUser}) tidak cocok dengan pemilik lisensi PES (@${pesLicState.owner}).`
+                    );
+                    return;
+                }
+            }
+
             const rawDur = Number(effect.duration || 0);
             // SA-CHAOS Gift Config stores duration in ms if >= 1000, or seconds if < 1000
             const durationSec = rawDur >= 1000 ? Math.round(rawDur / 1000) : (rawDur > 0 ? rawDur : 0);
@@ -1069,6 +1086,9 @@ class TikTokHandler {
                 console.warn(`[PES Dispatch] Gagal mengirim efek [${rawAction}] ke ${activePesProduct.toUpperCase()}: ${pesRes.message}`);
             }
         }
+
+        // Angkringan menerima efek lewat SSE, bukan WebSocket
+        global.featureHub?.sendAngkringanEffect?.(effect);
 
         // Tembak data ke seluruh WebSockets Game Client (GTA SA)
         this.wsServer.clients.forEach((clients) => {
@@ -1445,6 +1465,14 @@ class TikTokHandler {
     onMessage(data) {
         const uniqueId = data.user?.uniqueId || data.uniqueId || data.userId || "";
         const nickname = data.user?.nickname || data.nickname || data.user?.name || "";
+
+        if (global.featureHub && typeof global.featureHub.onTikTokChat === "function") {
+            try {
+                global.featureHub.onTikTokChat(data);
+            } catch (err) {
+                console.warn("[FeatureHub] onTikTokChat error:", err?.message || err);
+            }
+        }
         const senderInfo = {
             uniqueId,
             uniqueID: uniqueId,
@@ -1831,9 +1859,27 @@ class TikTokHandler {
 
             this.sendDiamondTrackingData(data, giftCountInfo);
 
+            if (global.featureHub && typeof global.featureHub.onTikTokGift === "function") {
+                try {
+                    const diamonds = Number(data.diamondCount ?? data.gift?.diamond_count ?? data.diamond_count ?? 0) || 0;
+                    global.featureHub.onTikTokGift({
+                        uniqueId,
+                        nickname,
+                        giftId: data.giftId,
+                        giftName: data.giftName || data.describe || data.gift?.name || "",
+                        diamondCount: diamonds,
+                        repeatCount: giftCountInfo.count || 1,
+                    });
+                } catch (err) {
+                    console.warn("[FeatureHub] onTikTokGift error:", err?.message || err);
+                }
+            }
+
             let gifts = readJson(path.join(APP_DATA_ROOT, "gifts.json"), []);
             let gift = gifts.find((x) => x.id == data.giftId);
             let giftName = gift?.name || data.giftName || data.describe || data.gift?.name || (data.giftId ? `Gift #${data.giftId}` : "Gift");
+
+            senderInfo.sourceGift = { id: data.giftId, name: giftName };
 
             let repeatMultiplier = 1;
             if (gift) {
@@ -2119,10 +2165,19 @@ class TikTokHandler {
                 this.onMessage(wsData.data);
             } else if (wsData.event == "gift") {
                 this.onGift(wsData.data);
+            } else if (wsData.event == "like") {
+                global.featureHub?.onTikTokLike?.(wsData.data);
+            } else if (wsData.event == "follow") {
+                global.featureHub?.onTikTokFollow?.(wsData.data);
+            } else if (wsData.event == "share" || wsData.event == "repost") {
+                global.featureHub?.onTikTokRepost?.(wsData.data);
+            } else if (wsData.event == "subscribe" || wsData.event == "superFan" || wsData.event == "sub") {
+                global.featureHub?.onTikTokSubscribe?.(wsData.data);
             } else if (donationPlatform.some(platform => wsData.event && wsData.event.includes(platform))) {
                 if (typeof global.claimDonationEffectOnce === "function" && !global.claimDonationEffectOnce(wsData.data)) {
                     console.log(`[IndoFinity Echo Skipped] Donasi sudah diproses oleh DonationRelay/Overlay.`);
                 } else {
+                    global.featureHub?.onDonation?.({ ...wsData.data, platform: wsData.event });
                     this.onDonation(wsData.data);
                 }
             } else if (wsData.event == "tiktokConnected" || wsData.event == "liveDetected") {
@@ -2130,6 +2185,7 @@ class TikTokHandler {
                 internal_Config.owner = detectedId;
                 this.isLive = true;
                 this.checkIndofinityStatusOnce();
+                global.featureHub?.onTikTokLiveConnected?.(detectedId);
                 console.info(`Connected to Tiktok Interactive to Room ${wsData.data?.roomInfo?.nickname || detectedId} with Room ID ${wsData.data?.roomId}`);
             }
         });
@@ -2247,6 +2303,7 @@ class TikTokHandler {
                     const detectedOwner = state?.roomInfo?.owner?.display_id || uniqueId;
                     internal_Config.owner = detectedOwner;
                     global.currentLiveUser = detectedOwner;
+                    global.featureHub?.onTikTokLiveConnected?.(detectedOwner);
                     console.log("Connected to TikTok LIVE chat!");
                     console.info(`[TikTokLiveConnection] Connected to TikTok LIVE Room: ${state?.roomInfo?.owner?.nickname || detectedOwner} (Room ID: ${state?.roomId || 'unknown'})`);
                 })
@@ -2270,6 +2327,26 @@ class TikTokHandler {
 
             connection.on("gift", (data) => {
                 this.onGift(data);
+            });
+
+            connection.on("like", (data) => {
+                global.featureHub?.onTikTokLike?.(data);
+            });
+
+            connection.on("follow", (data) => {
+                global.featureHub?.onTikTokFollow?.(data);
+            });
+
+            connection.on("share", (data) => {
+                global.featureHub?.onTikTokRepost?.(data);
+            });
+
+            connection.on("subscribe", (data) => {
+                global.featureHub?.onTikTokSubscribe?.(data);
+            });
+
+            connection.on("superFan", (data) => {
+                global.featureHub?.onTikTokSubscribe?.(data);
             });
 
             connection.on("disconnected", () => {
@@ -2365,46 +2442,67 @@ class TikTokHandler {
         }
 
         // IndoFinity connects via local desktop WebSocket (port 62024 or 21213)
-        // Enforce server-signed EdDSA connect-ticket before initiating IndoFinity socket
+        // Before V2 release, allow V1 connections without V2 JWT while still enforcing V1 owner match;
+        // when signed into V2 (or SA_CHAOS_REQUIRE_V2_CONNECT_TICKET=true), strictly enforce EdDSA connect-ticket.
         if (internal_Config.TiktokUseIndofinity || internal_Config.TikfinityEnable) {
             const auth = global.saChaosAuthSession || {};
             const target = internal_Config.TiktokUsername || auth.tiktok_username || this.tokenOwner || "";
+
+            const handleGateResult = (gate) => {
+                if (!gate.allowed) {
+                    TikTokGatewayStatus = "Disconnected";
+                    this.ownerMismatched = gate.code === "TIKTOK_MISMATCH";
+                    this.mismatchReason = gate.message;
+                    if (global.saChaosAuthSession) {
+                        global.saChaosAuthSession.lastConnectBlockError = {
+                            code: gate.code,
+                            message: gate.message,
+                            target,
+                            connector: "indofinity",
+                            at: new Date().toISOString(),
+                        };
+                    }
+                    if (global.mainWindowInstance && !global.mainWindowInstance.isDestroyed()) {
+                        try {
+                            global.mainWindowInstance.webContents.send("tiktok:live-connect-blocked", {
+                                code: gate.code,
+                                message: gate.message,
+                                target,
+                                connector: "indofinity",
+                            });
+                        } catch {}
+                    }
+                    console.warn(`[TikTokHandler] Koneksi IndoFinity ditolak (${gate.code}): ${gate.message}`);
+                    return;
+                }
+                if (this.ownerMismatched) {
+                    this.setOwnerMismatch(false, "");
+                }
+                if (global.saChaosAuthSession) {
+                    global.saChaosAuthSession.lastConnectBlockError = null;
+                }
+                this.connectTikfinity();
+            };
+
+            const legacyGate = evaluateLegacyV1LiveAccess({
+                target,
+                authSession: auth,
+                legacyV1Session: global.legacyV1TokenSession || null,
+                fallbackOwner: this.tokenOwner || global.tokenOwner || global.gameClientOwner || "",
+            });
+            if (legacyGate) {
+                handleGateResult(legacyGate);
+                return;
+            }
+
             requestAndVerifyConnectTicket({
                 target,
                 connector: "indofinity",
                 accessToken: auth.accessToken || null,
                 boundTikTok: auth.tiktok_username || "",
-                apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "http://localhost:4000",
+                apiBaseUrl: auth.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id",
             })
-                .then((gate) => {
-                    if (!gate.allowed) {
-                        TikTokGatewayStatus = "Disconnected";
-                        this.ownerMismatched = gate.code === "TIKTOK_MISMATCH";
-                        this.mismatchReason = gate.message;
-                        if (global.saChaosAuthSession) {
-                            global.saChaosAuthSession.lastConnectBlockError = {
-                                code: gate.code,
-                                message: gate.message,
-                                target,
-                                connector: "indofinity",
-                                at: new Date().toISOString(),
-                            };
-                        }
-                        if (global.mainWindowInstance && !global.mainWindowInstance.isDestroyed()) {
-                            try {
-                                global.mainWindowInstance.webContents.send("tiktok:live-connect-blocked", {
-                                    code: gate.code,
-                                    message: gate.message,
-                                    target,
-                                    connector: "indofinity",
-                                });
-                            } catch {}
-                        }
-                        console.warn(`[TikTokHandler] Koneksi IndoFinity ditolak (${gate.code}): ${gate.message}`);
-                        return;
-                    }
-                    this.connectTikfinity();
-                })
+                .then(handleGateResult)
                 .catch((err) => {
                     TikTokGatewayStatus = "Disconnected";
                     console.warn("[TikTokHandler] Gagal memverifikasi tiket koneksi:", err?.message || err);

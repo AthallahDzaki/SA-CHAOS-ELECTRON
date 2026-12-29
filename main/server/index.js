@@ -29,6 +29,7 @@ import {
 } from "./local-config.js";
 import { verifyTokenOwner } from "./indofinity.js";
 import { startHeartbeat, getLatestHeartbeatData } from "./heartbeat.js";
+import { startMobileBridge } from "./mobile-bridge.js";
 
 import {
   sleep,
@@ -213,6 +214,9 @@ async function StartServer() {
   console.log("Starting Server...");
   wsServer = new MultiWebSocketServer(CONNECTOR_PORTS);
   global.wsServerInstance = wsServer;
+
+  // Start TCP bridge for SA-CHAOS GTA SA Mobile (libSAChaos.so via adb reverse / LAN)
+  global.mobileBridge = startMobileBridge(55993);
 
   // Initialize the 30-second heartbeat to check IndoFinity / TikTok live status & owner
   startHeartbeat({ wsServer, intervalMs: 30000 });
@@ -630,6 +634,14 @@ async function StartServer() {
     if (!donation) return;
     if (!global.claimDonationEffectOnce(donation)) return;
 
+    if (global.featureHub && typeof global.featureHub.onDonation === "function") {
+      try {
+        global.featureHub.onDonation({ ...donation, source: donation.source || sourceLabel });
+      } catch (err) {
+        console.warn(`[FeatureHub] onDonation error:`, err?.message || err);
+      }
+    }
+
     if (TiktokHandler && typeof TiktokHandler.onDonation === "function") {
       TiktokHandler.onDonation(donation);
     } else {
@@ -713,7 +725,7 @@ async function StartServer() {
   // Flow: Alert -> Langsung Efek | Mediashare -> Efek -> Show Mediashare
   const dispatchMediaShareWithEffect = (sourceLabel, record) => {
     if (!record) return;
-    triggerDonationEffectOnly(sourceLabel, {
+    const donationPayload = {
       platform: record.platform || sourceLabel.toLowerCase(),
       id: record.id,
       donator_name: record.donator_name || "Donatur",
@@ -722,7 +734,27 @@ async function StartServer() {
       amount: Number(record.amount || 0),
       amount_raw: Number(record.amount || 0),
       message: record.message || "",
-    });
+      youtubeId: record.youtubeId || "",
+      youtubeUrl: record.youtubeUrl || record.mediaUrl || "",
+      media: {
+        id: record.youtubeId || "",
+        url: record.youtubeUrl || record.mediaUrl || "",
+        start: Number(record.start || 0),
+        end: Number(record.end || 0),
+        type: record.mediaType || "youtube",
+      },
+    };
+    const claimed = global.claimDonationEffectOnce(donationPayload);
+    if (claimed) {
+      global.featureHub?.onDonation?.({ ...donationPayload, source: sourceLabel });
+      if (TiktokHandler && typeof TiktokHandler.onDonation === "function") {
+        TiktokHandler.onDonation(donationPayload);
+      }
+    } else if (donationPayload.youtubeId || donationPayload.youtubeUrl) {
+      // Even if Alert WSS already claimed the effect (or mediashare payload has amount=0),
+      // still forward the MediaShare video directly to HTTP Donation Overlay (/overlay/donation)
+      global.featureHub?.donationOverlay?.enqueueDonation(donationPayload, { isTest: false });
+    }
     dispatchYouTubeMediaShareToDE(sourceLabel, record);
   };
 

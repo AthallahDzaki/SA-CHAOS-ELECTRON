@@ -36,11 +36,18 @@ import {
   requestAndVerifyConnectTicket,
   normalizeTikTokTarget,
   verifyConnectTicket,
+  evaluateLegacyV1LiveAccess,
 } from "./connect-ticket-verifier.js";
 import {
   globalTikTokObsStreamService,
   verifyObsAddonTicket,
 } from "./tiktok-obs-stream.js";
+import {
+  isGtaProductCode,
+  toCanonicalGtaProductKey,
+  resolveGtaAppDir,
+  ensureAndRunGtaSerialGenerator,
+} from "./gta-serial-key.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,6 +70,7 @@ import { exec } from "child_process";
 import { logHistory } from "./logger.js";
 import { TikTokGatewayStatus } from "./tiktok.js";
 import { randomNess } from "./random.js";
+import { FeatureHub } from "./features/index.js";
 import {
   PES_PRODUCTS,
   normalizePesProductId,
@@ -73,6 +81,12 @@ import {
 } from "../pes/pesRegistry.js";
 import { pesLicenseService } from "../pes/pesLicenseService.js";
 import { pesEngineService } from "../pes/pesEngineService.js";
+import {
+  ANGKRINGAN_KEY,
+  ANGKRINGAN_PRODUCT,
+  buildAngkringanEffectList,
+  withDefaultAngkringanGifts,
+} from "../games/angkringan.js";
 
 const UNKNOWN_PRODUCT_KEY = "UNKNOWN";
 const dynamicKeyStore = { UNKNOWN: UNKNOWN_PRODUCT_KEY };
@@ -151,6 +165,7 @@ export function hydrateDynamicProductCatalog(products = [], meta = {}) {
   }
 
   hydratePesProductsFromCatalog(list);
+  registerBuiltinProducts();
   dynamicCatalogMeta = {
     fetched_at: meta.fetched_at || meta.fetchedAt || new Date().toISOString(),
     etag: meta.etag || null,
@@ -178,6 +193,14 @@ export function upsertDynamicProductMetadata(rawProduct) {
   hydratePesProductsFromCatalog(Array.from(dynamicProductMap.values()));
   return item;
 }
+
+/** Game bawaan aplikasi. Tidak menimpa produk yang sudah datang dari server. */
+function registerBuiltinProducts() {
+  if (!dynamicProductMap.has(ANGKRINGAN_KEY)) {
+    upsertDynamicProductMetadata(ANGKRINGAN_PRODUCT);
+  }
+}
+registerBuiltinProducts();
 
 function resolveProductEffectUrl(productKey) {
   const normalizedKey = normalizeProductKey(productKey);
@@ -806,9 +829,20 @@ export class LocalConfigHandler {
         next();
       });
 
+      // Force root / index.html to load V2 dashboard (keep /overlay/* and /config/* unaffected)
+      this.app.get(["/", "/index.html"], (_req, res) => {
+        return res.redirect(302, "/v2");
+      });
+
       this.app.use(express.static(RENDERER_PATH, { extensions: ['html'], index: false }));
 
     this.ensureBootFiles();
+    this.featureHub = new FeatureHub({
+      localConfig: this,
+      onExecuteEffect: (effect, sender) => this.executeGoalEffect(effect, sender),
+    });
+    global.featureHub = this.featureHub;
+    this.app.use("/config", this.featureHub.createRouter());
     this.app.use("/config", this.handleConfigRoutes());
 
     this.app.use((err, req, res, next) => {
@@ -993,8 +1027,18 @@ export class LocalConfigHandler {
                 if (response.data && response.data.status !== "error") {
                   this.applyApiLicense(response.data);
                   tokenValidated = true;
-                  if (response.data.owner) {
-                    global.tokenOwner = response.data.owner;
+                  const detectedOwner = response.data.owner || null;
+                  global.legacyV1TokenSession = {
+                    validated: true,
+                    owner: detectedOwner,
+                    expiredAt: response.data.expired_at || response.data.expired_timestamp || null,
+                    validatedAt: new Date().toISOString(),
+                  };
+                  if (detectedOwner) {
+                    global.tokenOwner = detectedOwner;
+                    if (global.TiktokHandler) {
+                      global.TiktokHandler.setTokenOwner(detectedOwner);
+                    }
                   }
                 }
               }
@@ -1274,16 +1318,67 @@ export class LocalConfigHandler {
           global.TikTokProviderManager.updateLicenseOwner(tiktokUsername);
         }
       } else if (!user) {
-        global.tokenOwner = "";
+        global.tokenOwner = global.legacyV1TokenSession?.validated
+          ? (global.legacyV1TokenSession.owner || "")
+          : "";
       }
 
       if (user && accessToken) {
+        const syncedOwner = tiktokUsername || user.username || "";
+        const autoStartActivePesIfLicensed = () => {
+          const activePesId = normalizePesProductId(this.getProductCode());
+          if (activePesId && pesLicenseService.isProductVerified(activePesId)) {
+            pesEngineService.startProduct(activePesId).catch((err) => {
+              console.warn(`[LocalConfig] Auto-start active PES sidecar (${activePesId}) warning:`, err?.message || err);
+            });
+          }
+        };
+
+        if (Array.isArray(req.body?.products)) {
+          pesLicenseService.syncCloudEntitlements({
+            owner: syncedOwner,
+            products: req.body.products,
+          });
+          autoStartActivePesIfLicensed();
+        } else {
+          // Fallback: fetch active products directly from SA-CHAOS API so PES entitlements unlock immediately
+          axios
+            .get(`${String(apiBaseUrl || "https://api.sa-chaos.id").replace(/\/+$/, "")}/api/auth/me`, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              timeout: 10000,
+            })
+            .then((meRes) => {
+              const cloudProducts = meRes?.data?.data?.products;
+              if (Array.isArray(cloudProducts)) {
+                pesLicenseService.syncCloudEntitlements({
+                  owner: syncedOwner,
+                  products: cloudProducts,
+                });
+                autoStartActivePesIfLicensed();
+              }
+            })
+            .catch((err) => {
+              console.warn("[LocalConfig] Failed to sync PES cloud entitlements from /api/auth/me:", err?.message || err);
+            });
+        }
+
         // Non-blocking reconciliation + live SSE stream for Website Cloud Settings
         this.pullCloudConfig(null, { reconcileLocal: true }).catch((err) => {
           console.warn("[LocalConfig] Cloud config auto-pull skipped:", err?.message || err);
         });
         this.startCloudRealtimeSync();
+
+        // Auto-provision GTA SerialKeyGenerator HWID (1 folder with GTA exe) for GTA Classic/DE/VC
+        const currentCfg = this.getConfig();
+        const activeGtaPath = String(currentCfg?.General?.GTA_PATH || "").trim();
+        const activeProduct = this.getProductCode();
+        if (activeGtaPath && activeGtaPath !== "empty" && isGtaProductCode(activeProduct)) {
+          this.provisionGtaSerialHwid(activeGtaPath, activeProduct).catch((err) => {
+            console.warn("[LocalConfig] GTA SerialKeyGenerator auto-sync warning:", err?.message || err);
+          });
+        }
       } else {
+        pesLicenseService.clearCloudEntitlements();
         this.stopCloudRealtimeSync();
       }
 
@@ -2332,8 +2427,18 @@ export class LocalConfigHandler {
               if (response.data && response.data.status !== "error") {
                 this.applyApiLicense(response.data);
                 tokenValidated = true;
-                if (response.data.owner) {
-                  global.tokenOwner = response.data.owner;
+                const detectedOwner = response.data.owner || null;
+                global.legacyV1TokenSession = {
+                  validated: true,
+                  owner: detectedOwner,
+                  expiredAt: response.data.expired_at || response.data.expired_timestamp || null,
+                  validatedAt: new Date().toISOString(),
+                };
+                if (detectedOwner) {
+                  global.tokenOwner = detectedOwner;
+                  if (global.TiktokHandler) {
+                    global.TiktokHandler.setTokenOwner(detectedOwner);
+                  }
                 }
               }
             }
@@ -2345,10 +2450,46 @@ export class LocalConfigHandler {
         await this.switchProduct(detectedProduct, { force: true }).catch((err) =>
           console.warn("[LocalConfig] Product switch error on select-gta-path:", err.message)
         );
-        return res.json({ status: "success", path: cleanPath, product: detectedProduct, tokenValidated });
+
+        let serialHwidResult = null;
+        if (!detectedPesId && isGtaProductCode(detectedProduct)) {
+          serialHwidResult = await this.provisionGtaSerialHwid(cleanPath, detectedProduct).catch((err) => {
+            console.warn("[LocalConfig] GTA SerialKeyGenerator error on select-gta-path:", err?.message || err);
+            return { ok: false, error: err?.message || "Failed to run SerialKeyGenerator" };
+          });
+        }
+
+        return res.json({
+          status: "success",
+          path: cleanPath,
+          product: detectedProduct,
+          tokenValidated,
+          gtaSerialHwid: serialHwidResult?.ok ? serialHwidResult.hwid : null,
+        });
       }
 
       return res.json({ status: "error", message: "Game Path not found" });
+    });
+
+    router.post("/gta-serial-hwid", async (req, res) => {
+      try {
+        const cfg = this.getConfig();
+        const gtaPath = String(req.body?.gtaPath || cfg?.General?.GTA_PATH || "").trim();
+        const productCode = String(req.body?.product || this.getProductCode() || "").trim();
+        if (!gtaPath || gtaPath === "empty") {
+          return res.status(400).json({ status: "error", message: "GTA Path belum diatur." });
+        }
+        if (!isGtaProductCode(productCode)) {
+          return res.status(400).json({ status: "error", message: "SerialKeyGenerator hanya untuk GTA (Classic, DE, VC)." });
+        }
+        const result = await this.provisionGtaSerialHwid(gtaPath, productCode, {
+          force: true,
+          forceDownload: Boolean(req.body?.forceDownload),
+        });
+        return res.json({ status: "success", ...result });
+      } catch (err) {
+        return res.status(500).json({ status: "error", message: err?.message || "Gagal menjalankan SerialKeyGenerator." });
+      }
     });
 
 
@@ -2700,9 +2841,6 @@ export class LocalConfigHandler {
 
         if (owner) {
           global.tokenOwner = owner;
-          if (global.TiktokHandler) {
-            global.TiktokHandler.setTokenOwner(owner);
-          }
         }
 
         // Apply API License: extract edition / version and enforce multi-product switch
@@ -2750,6 +2888,20 @@ export class LocalConfigHandler {
           expiredAt: expiredAt || null,
           validatedAt: new Date().toISOString(),
         };
+
+        if (owner) {
+          global.tokenOwner = owner;
+          if (global.TiktokHandler) {
+            global.TiktokHandler.setTokenOwner(owner);
+          }
+        }
+
+        if (global.TiktokHandler && !global.TiktokHandler.tiktokConnection) {
+          const activeProv = config?.Tiktok?.Provider || config?.General?.TiktokProvider || TIKTOK_PROVIDERS.INDOFINITY;
+          if (activeProv !== TIKTOK_PROVIDERS.CUSTOM_BETA && typeof global.TiktokHandler.SetupTiktok === "function") {
+            global.TiktokHandler.SetupTiktok();
+          }
+        }
 
         return res.json({
           status: "success",
@@ -4586,6 +4738,22 @@ export class LocalConfigHandler {
     });
   }
 
+  /** Goal hanya menyimpan ID efek, jadi data lengkapnya diambil dari daftar efek game aktif. */
+  executeGoalEffect(effect, sender = {}) {
+    const run = this.updateCallbacks.executeEffect;
+    if (typeof run !== "function") return;
+    const list = this.getEffectsList().filter((e) => String(e.id).toLowerCase() !== "immune");
+    const found =
+      effect.id === "random"
+        ? list[Math.floor(Math.random() * list.length)]
+        : this.findEffectById(this.getEffectsList(), effect.id);
+    if (!found) {
+      console.warn(`[GoalService] Efek '${effect.id}' tidak ada di game aktif.`);
+      return;
+    }
+    run(found, { nickname: sender.sender, username: sender.sender, ...sender });
+  }
+
   emitUpdate(type, payload = {}) {
     let callback = this.updateCallbacks[type];
     if (typeof callback === "function") {
@@ -4601,6 +4769,7 @@ export class LocalConfigHandler {
       timestamp: new Date().toISOString(),
       ...payload,
     });
+    this.featureHub?.refreshAngkringan();
   }
 
   triggerSpinwheel(options = {}) {
@@ -4786,7 +4955,8 @@ export class LocalConfigHandler {
   async syncEffectsFromGithub(reason = "interval") {
     let config = this.getConfig();
     let productKey = this.resolveProductKey(config);
-    let effectUrl = resolveProductEffectUrl(productKey);
+    // Efek angkringan ada di aplikasi ini, jadi tidak pernah diambil dari luar.
+    let effectUrl = productKey === ANGKRINGAN_KEY ? "" : resolveProductEffectUrl(productKey);
 
     if (!effectUrl) {
       this.lastSyncMeta = {
@@ -5404,6 +5574,26 @@ export class LocalConfigHandler {
       return { allowed: true, code: "OK", target: check.target, claims: check.claims };
     }
 
+    const legacyGate = evaluateLegacyV1LiveAccess({
+      target: normTarget,
+      authSession: this.authSession,
+      legacyV1Session: global.legacyV1TokenSession || null,
+      fallbackOwner: global.tokenOwner || global.gameClientOwner || "",
+    });
+    if (legacyGate) {
+      if (!legacyGate.allowed) {
+        this.authSession.lastConnectBlockError = {
+          code: legacyGate.code,
+          message: legacyGate.message,
+          target: normTarget,
+          at: new Date().toISOString(),
+        };
+      } else {
+        this.authSession.lastConnectBlockError = null;
+      }
+      return legacyGate;
+    }
+
     const res = await requestAndVerifyConnectTicket({
       target: normTarget,
       connector,
@@ -5538,6 +5728,11 @@ export class LocalConfigHandler {
       }
     });
 
+    const streamFeatures =
+      this.featureHub && typeof this.featureHub.exportCloudSnapshot === "function"
+        ? this.featureHub.exportCloudSnapshot()
+        : undefined;
+
     return {
       general: generalCopy,
       gifts: configuredGifts,
@@ -5548,6 +5743,7 @@ export class LocalConfigHandler {
       excludedEffects,
       donationRelay,
       tiktok,
+      ...(streamFeatures ? { streamFeatures } : {}),
     };
   }
 
@@ -5876,6 +6072,15 @@ export class LocalConfigHandler {
         }
       }
 
+      if (cloud.streamFeatures && typeof cloud.streamFeatures === "object" && Object.keys(cloud.streamFeatures).length > 0) {
+        if (this.featureHub && typeof this.featureHub.applyCloudSnapshot === "function") {
+          this.featureHub.applyCloudSnapshot(cloud.streamFeatures);
+        }
+        appliedSections.push("streamFeatures");
+      } else if (reconcileLocal && this.featureHub && typeof this.featureHub.exportCloudSnapshot === "function") {
+        missingLocalSections.push("streamFeatures");
+      }
+
       return { appliedSections, missingLocalSections };
     } finally {
       this.isApplyingCloudConfig = false;
@@ -6106,6 +6311,11 @@ export class LocalConfigHandler {
     const currentProduct = this.getProductCode();
 
     if (currentProduct === newProduct) {
+      if (targetPesId && pesLicenseService.isProductVerified(targetPesId)) {
+        pesEngineService.startProduct(targetPesId).catch((err) => {
+          console.warn(`[LocalConfig] Ensure PES sidecar (${targetPesId}) running warning:`, err?.message || err);
+        });
+      }
       return { status: "success", product: newProduct, message: `Sudah berada di produk ${newProduct}` };
     }
 
@@ -6149,6 +6359,9 @@ export class LocalConfigHandler {
         run_combo: [],
         custom_label: "",
       }));
+      if (newProduct === ANGKRINGAN_KEY) {
+        nextGifts = withDefaultAngkringanGifts(nextGifts);
+      }
       this.writeJSON(targetGiftsPath, nextGifts);
       console.log(`[LocalConfig] Initialized fresh gift template for new product ${newProduct}`);
     }
@@ -6200,7 +6413,11 @@ export class LocalConfigHandler {
       if (pesEngineService.activeProduct) {
         pesEngineService.stopSidecar({ disconnectWs: true, waitRestoreMs: 500 }).catch(() => {});
       }
-      if (this.enableGithubSync) {
+      if (newProduct === ANGKRINGAN_KEY) {
+        const effects = { Function: buildAngkringanEffectList() };
+        this.writeJSON(this.effectsPath, effects);
+        this.emitUpdate("effects", { source: "builtin", effects });
+      } else if (this.enableGithubSync) {
         try {
           await this.syncEffectsFromGithub("product-switch");
         } catch (err) {
@@ -6286,7 +6503,10 @@ export class LocalConfigHandler {
     }
 
     if (config.Tiktok.Provider === undefined) {
-      config.Tiktok.Provider = DEFAULT_PROVIDER;
+      config.Tiktok.Provider =
+        config.Tiktok.TiktokUseIndofinity === true
+          ? TIKTOK_PROVIDERS.INDOFINITY
+          : DEFAULT_PROVIDER;
       changed = true;
     }
     if (config.General.TiktokProvider === undefined) {
@@ -6412,6 +6632,9 @@ export class LocalConfigHandler {
     const activePesId = normalizePesProductId(this.getProductCode());
     if (activePesId) {
       return { Function: buildSaChaosEffectListForPes(activePesId) };
+    }
+    if (this.getProductCode() === ANGKRINGAN_KEY) {
+      return { Function: buildAngkringanEffectList() };
     }
 
     let effects = this.readJSON(this.effectsPath, { Function: [] });
@@ -6901,6 +7124,123 @@ export class LocalConfigHandler {
       id: normalizedGoals[0] ? normalizedGoals[0].id : "",
       effect: normalizedGoals[0] ? normalizedGoals[0].effect : "",
     };
+  }
+
+  async syncGtaSerialHwidToApi(hwid, productCode, gtaPath) {
+    const cleanHwid = String(hwid || "").trim();
+    const accessToken = this.authSession?.accessToken;
+    const apiBaseUrl = String(this.authSession?.apiBaseUrl || "https://api.sa-chaos.id").replace(/\/+$/, "");
+    if (!cleanHwid || !accessToken) {
+      return { synced: false, reason: !accessToken ? "UNAUTHENTICATED" : "EMPTY_HWID" };
+    }
+
+    const canonicalKey = toCanonicalGtaProductKey(productCode);
+    const res = await axios.post(
+      `${apiBaseUrl}/api/auth/hwid`,
+      {
+        hwid: cleanHwid,
+        source: "gta_serial_generator",
+        ...(canonicalKey ? { product_key: canonicalKey } : {}),
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        timeout: 15000,
+      }
+    );
+
+    const legacyToken = res?.data?.data?.legacy_token || null;
+    if (legacyToken && gtaPath && gtaPath !== "empty") {
+      try {
+        const chaosDir = path.join(gtaPath, "ChaosMod");
+        const tokenFilePath = path.join(chaosDir, "token.txt");
+        if (!existsSync(tokenFilePath)) {
+          if (!existsSync(chaosDir)) {
+            mkdirSync(chaosDir, { recursive: true });
+          }
+          writeFileSync(tokenFilePath, String(legacyToken).trim(), "utf8");
+          console.log(`[LocalConfig] Auto-wrote GTA license token to ${tokenFilePath}`);
+        }
+      } catch (writeErr) {
+        console.warn("[LocalConfig] Failed to auto-write ChaosMod/token.txt:", writeErr?.message || writeErr);
+      }
+    }
+
+    return { synced: true, hwid: cleanHwid, legacyToken };
+  }
+
+  async provisionGtaSerialHwid(gtaPath, productCode, { force = false, forceDownload = false } = {}) {
+    if (!isGtaProductCode(productCode)) {
+      return { ok: false, skipped: true, reason: "NOT_GTA_PRODUCT" };
+    }
+
+    const exeDir = resolveGtaAppDir(gtaPath);
+    if (!exeDir) {
+      return { ok: false, skipped: true, reason: "INVALID_GTA_PATH" };
+    }
+
+    if (this._gtaSerialProvisionInFlight) {
+      return this._gtaSerialProvisionInFlight;
+    }
+
+    const runPromise = (async () => {
+      const cfg = this.getConfig();
+      cfg.General = cfg.General || {};
+      const cachedHwid = String(cfg.General.GtaSerialHwid || "").trim();
+      const cachedDir = String(cfg.General.GtaSerialHwidPath || "").trim();
+
+      let hwid = "";
+      let downloaded = false;
+      let exePath = path.join(exeDir, "SerialKeyGenerator.exe");
+
+      if (!force && !forceDownload && cachedHwid && cachedDir.toLowerCase() === exeDir.toLowerCase()) {
+        hwid = cachedHwid;
+      } else {
+        console.log(`[LocalConfig] Running SerialKeyGenerator.exe in GTA folder: ${exeDir}`);
+        const gen = await ensureAndRunGtaSerialGenerator(exeDir, { forceDownload });
+        hwid = gen.hwid;
+        downloaded = gen.downloaded;
+        exePath = gen.exePath;
+
+        const latestCfg = this.getConfig();
+        latestCfg.General = latestCfg.General || {};
+        latestCfg.General.GtaSerialHwid = hwid;
+        latestCfg.General.GtaSerialHwidPath = exeDir;
+        this.writeJSON(this.configPath, latestCfg);
+        console.log(`[LocalConfig] Captured GTA Serial HWID (${hwid.slice(0, 12)}...${hwid.slice(-12)})`);
+      }
+
+      let apiSync = { synced: false, reason: "UNAUTHENTICATED" };
+      if (this.authSession?.accessToken) {
+        try {
+          apiSync = await this.syncGtaSerialHwidToApi(hwid, productCode, gtaPath);
+          console.log(`[LocalConfig] Synced GTA Serial HWID to API (synced=${apiSync.synced})`);
+        } catch (err) {
+          console.warn("[LocalConfig] Failed to sync GTA Serial HWID to API:", err?.message || err);
+          apiSync = { synced: false, error: err?.message || "API_SYNC_FAILED" };
+        }
+      }
+
+      return {
+        ok: true,
+        hwid,
+        exeDir,
+        exePath,
+        downloaded,
+        apiSync,
+      };
+    })();
+
+    this._gtaSerialProvisionInFlight = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (this._gtaSerialProvisionInFlight === runPromise) {
+        this._gtaSerialProvisionInFlight = null;
+      }
+    }
   }
 }
 
