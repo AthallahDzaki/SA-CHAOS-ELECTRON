@@ -227,7 +227,7 @@ export class GiftUpdaterService {
       );
 
       this.sseHub.broadcast("gift_updater", "synced", this.getStatus());
-      return { ok: true, ...mergeResult, status: this.getStatus() };
+      return { ok: true, ...mergeResult, ...this.getStatus() };
     } catch (err) {
       const msg = err?.response?.data?.message || err?.message || "Failed to sync gifts";
       this.status.syncing = false;
@@ -235,7 +235,7 @@ export class GiftUpdaterService {
       this.status.lastError = msg;
       console.warn(`[GiftUpdater] Sync (${reason}) failed: ${msg}`);
       this.sseHub.broadcast("gift_updater", "error", this.getStatus());
-      return { ok: false, message: msg, status: this.getStatus() };
+      return { ok: false, message: msg, ...this.getStatus() };
     } finally {
       this.syncing = false;
       this.status.syncing = false;

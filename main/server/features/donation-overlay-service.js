@@ -151,8 +151,8 @@ export class DonationOverlayService {
     if (!videoId || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
 
     const urlStart = extractYoutubeStartFromUrl(rawDonation.youtubeUrl || yt.rawSrc || rawDonation.message);
-    const start = Math.max(0, Number(rawDonation.start ?? yt.start ?? urlStart ?? 0) || 0);
-    const rawEnd = Math.max(0, Number(rawDonation.end ?? yt.end ?? 0) || 0);
+    const start = Math.max(0, Number(rawDonation.start || yt.start || urlStart || 0) || 0);
+    const rawEnd = Math.max(0, Number(rawDonation.end || yt.end || 0) || 0);
     const maxDur = Math.max(5, Number(this.config.youtubeMaxDurationSeconds) || 60);
 
     let clipSeconds = maxDur;
