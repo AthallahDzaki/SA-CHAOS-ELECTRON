@@ -369,6 +369,12 @@ export class SoundboardService {
       return res.json({ status: "success" });
     });
 
+    router.post("/soundboard/delete-clip", (req, res) => {
+      const removed = this.deleteClip(String(req.body?.id || ""));
+      if (!removed) return res.status(404).json({ status: "error", message: "Clip not found" });
+      return res.json({ status: "success", ...this.getPublicState() });
+    });
+
     router.post("/soundboard/play/:id", (req, res) => {
       const result = this.playClip(req.params.id, {
         triggeredBy: String(req.body?.triggeredBy || "manual"),
