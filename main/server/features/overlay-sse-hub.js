@@ -8,6 +8,7 @@ export class OverlaySseHub {
   constructor() {
     this.clients = new Map();
     this.snapshotProviders = new Map();
+    this.broadcastListeners = new Set();
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat();
     }, 20000);
@@ -19,6 +20,12 @@ export class OverlaySseHub {
   registerSnapshotProvider(channel, providerFn) {
     if (!channel || typeof providerFn !== "function") return;
     this.snapshotProviders.set(String(channel).trim().toLowerCase(), providerFn);
+  }
+
+  addBroadcastListener(listenerFn) {
+    if (typeof listenerFn !== "function") return () => {};
+    this.broadcastListeners.add(listenerFn);
+    return () => this.broadcastListeners.delete(listenerFn);
   }
 
   handleSseRequest(req, res) {
@@ -104,6 +111,12 @@ export class OverlaySseHub {
         // Also emit generic "message" for listeners that prefer onmessage
         this.writeEvent(client.res, "message", envelope);
       }
+    }
+
+    for (const listener of this.broadcastListeners) {
+      try {
+        listener(normalizedChannel, eventType, payload);
+      } catch {}
     }
   }
 

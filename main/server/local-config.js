@@ -6136,6 +6136,7 @@ export class LocalConfigHandler {
             Accept: "text/event-stream",
             Authorization: `Bearer ${token}`,
             "X-Sync-Client-Id": this.syncClientId,
+            "X-Client-Type": "electron",
           },
           signal: controller.signal,
         });
@@ -6163,7 +6164,11 @@ export class LocalConfigHandler {
                 const rawData = dataLines.join("\n");
                 try {
                   const payload = JSON.parse(rawData);
-                  if (eventName === "cloud-config-updated" && payload) {
+                  if (eventName === "ready") {
+                    this.scheduleRemoteStatePush(300);
+                  } else if (eventName === "remote-command" && payload) {
+                    this.featureHub?.handleRemoteCommand?.(payload).catch(() => {});
+                  } else if (eventName === "cloud-config-updated" && payload) {
                     const eventClientId = payload.client_id || payload.clientId || null;
                     if (eventClientId && eventClientId === this.syncClientId) {
                       // Self-echo from our own push — skip
@@ -6205,6 +6210,33 @@ export class LocalConfigHandler {
         }, delay);
       }
     })();
+  }
+
+  scheduleRemoteStatePush(delayMs = 250) {
+    if (!this.authSession?.accessToken || !this.featureHub?.exportRemoteLiveState) return;
+    if (this._remoteStatePushTimer) clearTimeout(this._remoteStatePushTimer);
+    this._remoteStatePushTimer = setTimeout(() => {
+      this._remoteStatePushTimer = null;
+      this.pushRemoteLiveState().catch(() => {});
+    }, Math.max(50, Number(delayMs) || 250));
+  }
+
+  async pushRemoteLiveState() {
+    const token = this.authSession?.accessToken;
+    if (!token || !this.featureHub?.exportRemoteLiveState || typeof fetch !== "function") return;
+    const apiBase = String(
+      this.authSession?.apiBaseUrl || process.env.SA_CHAOS_API_URL || "https://api.sa-chaos.id"
+    ).replace(/\/+$/, "");
+    const state = this.featureHub.exportRemoteLiveState();
+    await fetch(`${apiBase}/api/remote-control/state`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "X-Sync-Client-Id": this.syncClientId,
+      },
+      body: JSON.stringify({ state }),
+    });
   }
 
   async pullCloudConfig(productKeyOverride = null, { reconcileLocal = true } = {}) {

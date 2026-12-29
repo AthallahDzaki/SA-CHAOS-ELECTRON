@@ -40,6 +40,130 @@ export class FeatureHub {
     this.youtube = new YouTubeRequestService({ localConfig, sseHub: this.sseHub });
     this.giftUpdater = new GiftUpdaterService({ localConfig, sseHub: this.sseHub });
     this.screen = new ScreenService({ localConfig, sseHub: this.sseHub });
+
+    this._lastSubathonRemotePush = 0;
+    this.sseHub.addBroadcastListener((channel, eventType) => {
+      if (channel === "tiktok" || channel === "angkringan") return;
+      if (channel === "youtube" && eventType === "progress") return;
+      if (channel === "subathon" && eventType === "tick") {
+        const now = Date.now();
+        if (now - this._lastSubathonRemotePush < 5000) return;
+        this._lastSubathonRemotePush = now;
+      }
+      this.localConfig?.scheduleRemoteStatePush?.(250);
+    });
+  }
+
+  /**
+   * Live runtime snapshot pushed to Cloud API for real-time Web <-> App Remote Control.
+   */
+  exportRemoteLiveState() {
+    return {
+      youtube: this.youtube.getPublicState(),
+      subathon: this.subathon.getPublicState(),
+      soundboard: this.soundboard.getPublicState(),
+      tts: this.tts.getPublicState(),
+      donationOverlay: this.donationOverlay.getPublicState(),
+      goal: this.goal.getPublicState(),
+      screen: this.screen.getPublicState(),
+    };
+  }
+
+  /**
+   * Executes a real-time remote control command sent from the Web Dashboard.
+   */
+  async handleRemoteCommand({ feature, action, payload = {} } = {}) {
+    const f = String(feature || "").toLowerCase();
+    const a = String(action || "").toLowerCase();
+    const p = payload && typeof payload === "object" ? payload : {};
+
+    try {
+      if (f === "youtube") {
+        if (a === "add") {
+          const query = String(p.query || p.url || "").trim();
+          const requestedBy = String(p.requestedBy || this.localConfig?.authSession?.tiktok_username || "Admin (Web)").trim();
+          const preResolved = p.videoId ? p : null;
+          await this.youtube.addRequest(query, {
+            requestedBy,
+            requestedById: requestedBy.toLowerCase(),
+            requestedByRole: "Admin",
+            bypassLimits: true,
+            preResolved,
+          });
+        } else if (a === "pause") {
+          this.youtube.togglePause(p.paused !== undefined ? Boolean(p.paused) : null);
+        } else if (a === "resume") {
+          this.youtube.togglePause(false);
+        } else if (a === "skip") {
+          this.youtube.skip();
+        } else if (a === "clear") {
+          this.youtube.clearQueue();
+        } else if (a === "remove" && p.id) {
+          this.youtube.removeFromQueue(p.id);
+        } else if (a === "play-now" && p.id) {
+          this.youtube.playNowFromQueue(p.id);
+        } else if (a === "volume" && p.volume !== undefined) {
+          this.youtube.saveConfig({ volume: Number(p.volume) });
+        }
+      } else if (f === "subathon") {
+        if (a === "start") this.subathon.start();
+        else if (a === "pause") this.subathon.pause();
+        else if (a === "reset") this.subathon.reset(p.initialSeconds ?? null);
+        else if (a === "add-time") {
+          this.subathon.addTime(Number(p.seconds) || 0, {
+            reason: String(p.reason || "remote-web"),
+            user: String(p.user || "Host (Web)"),
+          });
+        }
+      } else if (f === "soundboard") {
+        if (a === "play" && p.id) {
+          this.soundboard.playClip(p.id, { triggeredBy: "remote-web", force: true });
+        } else if (a === "stop") {
+          this.soundboard.stopAll();
+        }
+      } else if (f === "tts") {
+        if (a === "test") {
+          const text = String(p.text || "Tes suara TTS SA-CHAOS!");
+          this.tts.enqueue({
+            username: String(p.username || "Tester"),
+            displayText: text,
+            spokenText: text,
+            source: "remote-web",
+            force: true,
+          });
+        } else if (a === "skip") {
+          this.tts.skipCurrent();
+        } else if (a === "clear") {
+          this.tts.clearQueue();
+        }
+      } else if (f === "donation") {
+        if (a === "test") {
+          this.donationOverlay.enqueueDonation(p, { isTest: true });
+        } else if (a === "skip") {
+          this.donationOverlay.skipCurrent();
+        } else if (a === "clear") {
+          this.donationOverlay.clearQueue();
+        }
+      } else if (f === "goal") {
+        if (a === "simulate") {
+          this.goal.recordMetric(String(p.metric || "like").toLowerCase(), Math.max(1, Number(p.amount) || 1), {
+            simulated: true,
+            user: "Remote Web",
+          });
+        } else if (a === "reset" && p.id) {
+          this.goal.resetGoal(p.id);
+        }
+      } else if (f === "screen") {
+        if (a === "play" && p.id) {
+          this.screen.playItem(p.id, { user: String(p.user || "Remote Web"), force: true });
+        } else if (a === "stop") {
+          this.screen.stopScreen(p.screenId || "all");
+        }
+      }
+      this.localConfig?.scheduleRemoteStatePush?.(80);
+    } catch (err) {
+      console.warn(`[FeatureHub] Remote command ${f}:${a} failed:`, err?.message || err);
+    }
   }
 
   /**
@@ -381,6 +505,7 @@ export class FeatureHub {
           "tts",
           "youtube-request",
           "gift-updater",
+          "screen",
         ],
       });
     });
