@@ -22,14 +22,17 @@ import {
   PRODUCT_KEYS,
   normalizeProductKey,
   detectProductFromGamePath,
+  resolveProductRunningPort,
+  isMobileProduct,
   normalizeTrafficDensityValue,
   normalizeAudioVolume,
   normalizeMediaShareConfig,
   syncChaosModIni,
 } from "./local-config.js";
+import { isPesProduct } from "../pes/sidecarRegistry.js";
 import { verifyTokenOwner } from "./indofinity.js";
 import { startHeartbeat, getLatestHeartbeatData } from "./heartbeat.js";
-import { startMobileBridge } from "./mobile-bridge.js";
+import { MobileBridgeServer, startMobileBridge } from "./mobile-bridge.js";
 import { liveEventRelay } from "./live-event-relay.js";
 
 import {
@@ -62,40 +65,83 @@ let runtimeState = {
   goalConfig: { goals: [], id: "", effect: "" },
 };
 
-const CONNECTOR_PORTS = [
-  { name: "Classic", port: 42069 },
-  { name: "Mountain", port: 34429 },
-  { name: "Definitive Edition", port: 55992 }
-];
-
 class MultiWebSocketServer {
-  constructor(portMappings) {
+  constructor(portMappings = []) {
     this.servers = [];
     this.httpServers = [];
+    this.activePortMap = new Map();
     this.failedMappings = new Map();
-    this.portMappings = [...portMappings];
-    
-    // Add custom user port if it exists and is not already in the array
-    let customPort = GeneralConfig?.General?.GUIWebsocketPort;
-    if (customPort && !this.portMappings.find(m => m.port === customPort)) {
-      this.portMappings.push({ name: "Custom (Config)", port: customPort });
-    }
+    this._eventListeners = [];
+    this.portMappings = Array.isArray(portMappings) ? [...portMappings] : [];
 
-    this.portMappings.forEach(mapping => {
+    this.portMappings.forEach((mapping) => {
       this.initPort(mapping);
     });
 
-    Object.defineProperty(this, 'clients', {
-      get: function() {
+    Object.defineProperty(this, "clients", {
+      get: function () {
         let allClients = new Set();
-        this.servers.forEach(server => {
+        this.servers.forEach((server) => {
           if (server.clients) {
-            server.clients.forEach(client => allClients.add(client));
+            server.clients.forEach((client) => allClients.add(client));
           }
         });
         return allClients;
-      }
+      },
     });
+  }
+
+  closeAllPorts() {
+    for (const server of this.servers) {
+      try {
+        if (server.clients) {
+          for (const client of server.clients) {
+            try {
+              client.terminate();
+            } catch {}
+          }
+        }
+        server.close();
+      } catch {}
+    }
+    for (const httpServer of this.httpServers) {
+      try {
+        httpServer.close();
+      } catch {}
+    }
+    this.servers = [];
+    this.httpServers = [];
+    this.activePortMap.clear();
+    this.failedMappings.clear();
+    this.portMappings = [];
+    global.failedConnectorPorts = [];
+  }
+
+  setActivePort(port, name = "Game Server") {
+    const parsed = Number(port);
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      if (this.activePortMap.size > 0 || this.servers.length > 0) {
+        console.log(`[Connector Socket] Stopping Electron WS server (${name}: delegated to sidecar/external transport)`);
+        this.closeAllPorts();
+      }
+      return { activePorts: [] };
+    }
+
+    if (this.activePortMap.size === 1 && this.activePortMap.has(parsed) && !this.failedMappings.has(parsed)) {
+      const entry = this.activePortMap.get(parsed);
+      if (entry?.mapping) entry.mapping.name = name;
+      return { activePorts: [parsed] };
+    }
+
+    this.closeAllPorts();
+    const mapping = { name, port: parsed };
+    this.portMappings = [mapping];
+    this.initPort(mapping);
+    return { activePorts: [parsed] };
+  }
+
+  getActivePorts() {
+    return Array.from(this.activePortMap.keys());
   }
 
   initPort(mapping) {
@@ -161,8 +207,12 @@ class MultiWebSocketServer {
       server.on("connection", (client) => {
         client.connectorMapping = mapping;
       });
+      for (const { event, callback } of this._eventListeners) {
+        server.on(event, callback);
+      }
       this.servers.push(server);
       this.httpServers.push(httpServer);
+      this.activePortMap.set(mapping.port, { server, httpServer, mapping });
 
       httpServer.listen(mapping.port, () => {
         console.log(`[Connector Socket] Listening on port ${mapping.port} (${mapping.name})`);
@@ -186,7 +236,8 @@ class MultiWebSocketServer {
   }
 
   on(event, callback) {
-    this.servers.forEach(server => server.on(event, callback));
+    this._eventListeners.push({ event, callback });
+    this.servers.forEach((server) => server.on(event, callback));
   }
 }
 
@@ -213,11 +264,21 @@ export async function repairWinNATAndRetry() {
 
 async function StartServer() {
   console.log("Starting Server...");
-  wsServer = new MultiWebSocketServer(CONNECTOR_PORTS);
-  global.wsServerInstance = wsServer;
+  const initialProduct = normalizeProductKey(GeneralConfig?.General?.Product || PRODUCT_KEYS.DE);
+  const initialPort = resolveProductRunningPort(initialProduct, null, GeneralConfig?.General?.GUIWebsocketPort);
 
-  // Start TCP bridge for SA-CHAOS GTA SA Mobile (libSAChaos.so via adb reverse / LAN)
-  global.mobileBridge = startMobileBridge(55993);
+  if (isPesProduct(initialProduct)) {
+    wsServer = new MultiWebSocketServer([]);
+    global.mobileBridge = new MobileBridgeServer(55993);
+  } else if (isMobileProduct(initialProduct)) {
+    wsServer = new MultiWebSocketServer([]);
+    global.mobileBridge = startMobileBridge(initialPort || 55993);
+  } else {
+    const startPort = initialPort || 55992;
+    wsServer = new MultiWebSocketServer([{ name: initialProduct || "Game Server", port: startPort }]);
+    global.mobileBridge = new MobileBridgeServer(55993);
+  }
+  global.wsServerInstance = wsServer;
 
   // Teruskan event TikTok LIVE ke aplikasi lokal seperti KotaLive (ws://127.0.0.1:62025/)
   liveEventRelay.start();

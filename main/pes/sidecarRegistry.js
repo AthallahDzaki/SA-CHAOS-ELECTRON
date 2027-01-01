@@ -30,6 +30,10 @@ export function hydratePesProductsFromCatalog(products = []) {
 
     nextIds.push(pid);
     const isDownhill = pid === "downhill";
+    const rawPort = Number(
+      raw.running_port ?? raw.runningPort ?? meta.runningPort ?? meta.running_port ?? meta.defaultWsPort ?? 0
+    );
+    const runningPort = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 8765;
     nextMap[pid] = {
       productId: pid,
       gameKind: meta.gameKind || (isDownhill ? "downhill" : "pes"),
@@ -37,6 +41,7 @@ export function hydratePesProductsFromCatalog(products = []) {
       name: raw.title || raw.name || raw.product_key,
       shortName: raw.short_name || raw.shortName || (isDownhill ? "Downhill" : pid.toUpperCase()),
       processName: raw.exe_name || raw.exeName || raw.exe || (isDownhill ? "dhd.exe" : ""),
+      runningPort,
       arch: meta.arch || (isDownhill ? "x64" : "x86"),
       sidecarExe: meta.sidecarExe || (isDownhill ? "SA_CHAOS_DOWNHILL.exe" : ""),
       sidecarPy: meta.sidecarPy || "",
@@ -265,6 +270,13 @@ export function getPesProductMeta(raw) {
 }
 
 export const getSidecarProductMeta = getPesProductMeta;
+
+export function getSidecarRunningPort(raw, fallbackPort = 8765) {
+  const meta = getPesProductMeta(raw);
+  const p = Number(meta?.runningPort || 0);
+  if (Number.isInteger(p) && p >= 1024 && p <= 65535) return p;
+  return fallbackPort;
+}
 
 function resolveEffectTableForProduct(normProd) {
   if (!normProd) return [];

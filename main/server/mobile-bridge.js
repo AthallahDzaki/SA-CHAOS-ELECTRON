@@ -161,6 +161,36 @@ export class MobileBridgeServer {
     return this;
   }
 
+  stop() {
+    for (const sock of this.clients) {
+      try {
+        sock.destroy();
+      } catch {}
+    }
+    this.clients.clear();
+    if (this.server) {
+      try {
+        this.server.close();
+      } catch {}
+      this.server = null;
+    }
+    this.listening = false;
+  }
+
+  setPort(nextPort) {
+    const parsed = Number(nextPort);
+    if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+      this.stop();
+      return this;
+    }
+    if (this.server && this.listening && this.port === parsed) {
+      return this;
+    }
+    this.stop();
+    this.port = parsed;
+    return this.start();
+  }
+
   sendPayload(rawPayload) {
     if (this.clients.size === 0) return 0;
     const cmd = normalizeMobileCommand(rawPayload);

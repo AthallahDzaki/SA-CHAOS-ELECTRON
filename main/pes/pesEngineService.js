@@ -11,6 +11,7 @@ import {
   normalizePesProductId,
   isActionAllowedForProduct,
   isDownhillProduct,
+  getSidecarRunningPort,
 } from "./sidecarRegistry.js";
 import {
   pesLicenseService,
@@ -43,7 +44,8 @@ try {
   isElectronPackaged = false;
 }
 
-export const PES_WS_URL = "ws://127.0.0.1:8765";
+export const DEFAULT_SIDECAR_WS_PORT = 8765;
+export const PES_WS_URL = `ws://127.0.0.1:${DEFAULT_SIDECAR_WS_PORT}`;
 const WS_RECONNECT_DELAY_MS = 1750;
 const STATUS_POLL_INTERVAL_MS = 1000;
 const SWITCH_COOLDOWN_MS = 500;
@@ -499,11 +501,20 @@ class PesEngineService extends EventEmitter {
     return [...new Set(dirs.filter(Boolean))];
   }
 
+  getPortForProduct(productId = this.activeProduct) {
+    return getSidecarRunningPort(productId, DEFAULT_SIDECAR_WS_PORT);
+  }
+
+  getWsUrlForProduct(productId = this.activeProduct) {
+    return `ws://127.0.0.1:${this.getPortForProduct(productId)}`;
+  }
+
   resolveSidecarLaunch(productId) {
     const meta = PES_PRODUCTS[productId];
     if (!meta) return null;
 
     const searchDirs = this.getSidecarSearchDirs(productId);
+    const portStr = String(this.getPortForProduct(productId));
 
     const findExe = () => {
       if (!meta.sidecarExe) return null;
@@ -513,7 +524,7 @@ class PesEngineService extends EventEmitter {
           return {
             mode: "exe",
             command: exePath,
-            args: ["--host", "127.0.0.1", "--port", "8765"],
+            args: ["--host", "127.0.0.1", "--port", portStr],
             cwd: dir,
             filePath: exePath,
           };
@@ -530,7 +541,7 @@ class PesEngineService extends EventEmitter {
           return {
             mode: "python",
             command: "python",
-            args: [pyPath, "--host", "127.0.0.1", "--port", "8765"],
+            args: [pyPath, "--host", "127.0.0.1", "--port", portStr],
             cwd: dir,
             filePath: pyPath,
           };
@@ -565,9 +576,11 @@ class PesEngineService extends EventEmitter {
         : { found: false, mode: null, filePath: null };
     }
 
+    const activePort = this.getPortForProduct(this.activeProduct);
     return {
       activeProduct: this.activeProduct,
-      wsUrl: PES_WS_URL,
+      wsPort: activePort,
+      wsUrl: `ws://127.0.0.1:${activePort}`,
       wsConnected: this.wsConnected,
       sidecarRunning: Boolean(this.sidecarProcess && !this.sidecarProcess.killed),
       sidecarPid: this.sidecarPid,
@@ -753,12 +766,14 @@ class PesEngineService extends EventEmitter {
         };
       }
 
-      // 2. Stop previous sidecar cleanly & clear any orphaned sidecar holding port 8765
+      // 2. Stop previous sidecar cleanly & clear any orphaned sidecar holding target port
+      const targetPort = this.getPortForProduct(productId);
+      const targetWsUrl = `ws://127.0.0.1:${targetPort}`;
       if (this.sidecarProcess || (this.activeProduct && this.activeProduct !== productId) || forceRestart) {
         await this.stopSidecar({ disconnectWs: true, waitRestoreMs: SWITCH_COOLDOWN_MS });
       }
       await this._killOrphanedSidecars();
-      const portFree = await this._waitForPortFree(8765, 2500);
+      const portFree = await this._waitForPortFree(targetPort, 2500);
 
       this.activeProduct = productId;
       this.lastStatus = null;
@@ -767,7 +782,7 @@ class PesEngineService extends EventEmitter {
       if (!portFree) {
         this._pushLog(
           "warn",
-          `Port 8765 masih digunakan oleh proses lain — menyambungkan langsung ke WebSocket ${PES_WS_URL} tanpa spawn duplikat.`
+          `Port ${targetPort} masih digunakan oleh proses lain — menyambungkan langsung ke WebSocket ${targetWsUrl} tanpa spawn duplikat.`
         );
         this._startWsLoop();
         this._emitState();
@@ -775,7 +790,8 @@ class PesEngineService extends EventEmitter {
           ok: true,
           reusedExistingPort: true,
           productId,
-          message: `Terhubung ke sidecar aktif pada ${PES_WS_URL}.`,
+          wsPort: targetPort,
+          message: `Terhubung ke sidecar aktif pada ${targetWsUrl}.`,
           state: this.getState(),
         };
       }
@@ -797,7 +813,7 @@ class PesEngineService extends EventEmitter {
         if (skipSpawnIfMissing) {
           this._pushLog(
             "warn",
-            `Sidecar ${PES_PRODUCTS[productId].sidecarExe} tidak ditemukan; mencoba koneksi ke WebSocket eksternal ${PES_WS_URL}.`
+            `Sidecar ${PES_PRODUCTS[productId].sidecarExe} tidak ditemukan; mencoba koneksi ke WebSocket eksternal ${targetWsUrl}.`
           );
           this._startWsLoop();
           this._emitState();
@@ -805,7 +821,8 @@ class PesEngineService extends EventEmitter {
             ok: true,
             externalOnly: true,
             productId,
-            message: `Terhubung ke mode WebSocket eksternal (${PES_WS_URL}).`,
+            wsPort: targetPort,
+            message: `Terhubung ke mode WebSocket eksternal (${targetWsUrl}).`,
             state: this.getState(),
           };
         }
@@ -1085,14 +1102,15 @@ class PesEngineService extends EventEmitter {
       return;
     }
 
+    const targetWsUrl = this.getWsUrlForProduct(this.activeProduct);
     try {
-      const ws = new WebSocket(PES_WS_URL);
+      const ws = new WebSocket(targetWsUrl);
       this.ws = ws;
 
       ws.on("open", () => {
         if (this.ws !== ws) return;
         this.wsConnected = true;
-        this._pushLog("info", `WebSocket connected to ${PES_WS_URL}`);
+        this._pushLog("info", `WebSocket connected to ${targetWsUrl}`);
         this._emitState();
 
         // Send saved game path if any
@@ -1128,7 +1146,7 @@ class PesEngineService extends EventEmitter {
           this.statusPollTimer = null;
         }
         if (wasConnected) {
-          this._pushLog("warn", `WebSocket disconnected from ${PES_WS_URL}`);
+          this._pushLog("warn", `WebSocket disconnected from ${targetWsUrl}`);
           this._emitState();
         }
         this._scheduleReconnect();
@@ -1308,7 +1326,7 @@ class PesEngineService extends EventEmitter {
       return {
         ok: false,
         code: "WS_DISCONNECTED",
-        message: `WebSocket sidecar (${PES_WS_URL}) belum terhubung.`,
+        message: `WebSocket sidecar (${this.getWsUrlForProduct(this.activeProduct)}) belum terhubung.`,
       };
     }
 

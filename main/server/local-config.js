@@ -76,6 +76,7 @@ import {
   PES_PRODUCTS,
   normalizePesProductId,
   isPesProduct,
+  getSidecarRunningPort,
   buildSaChaosEffectListForPes,
   getRegistrySnapshot,
   hydratePesProductsFromCatalog,
@@ -110,11 +111,74 @@ let dynamicCatalogMeta = {
   source: "uninitialized",
 };
 
+function parseValidPort(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1024 || n > 65535) return null;
+  return n;
+}
+
+export function isMobileProduct(productKey, metadata = null) {
+  const normalized = normalizeProductKey(productKey);
+  const item = dynamicProductMap.get(normalized) || metadata || null;
+  const exe = String(item?.exe_name || item?.exe || "").toLowerCase();
+  const cat = String(item?.category || "").toLowerCase();
+  const transport = String(item?.metadata?.transport || "").toLowerCase();
+  return (
+    transport === "tcp_mobile" ||
+    exe.endsWith(".apk") ||
+    cat === "android" ||
+    cat === "mobile" ||
+    normalized.includes("ANDROID") ||
+    normalized.includes("MOBILE")
+  );
+}
+
+export function resolveProductRunningPort(productKey, metadata = null, fallbackPort = null) {
+  const normalized = normalizeProductKey(productKey);
+  const catalogItem = dynamicProductMap.get(normalized) || null;
+  const metaObj = metadata?.metadata || metadata || {};
+  const catalogMeta = catalogItem?.metadata || {};
+
+  const explicit =
+    parseValidPort(metadata?.running_port) ??
+    parseValidPort(metadata?.runningPort) ??
+    parseValidPort(metaObj?.runningPort) ??
+    parseValidPort(metaObj?.running_port) ??
+    parseValidPort(metaObj?.defaultWsPort) ??
+    parseValidPort(catalogItem?.running_port) ??
+    parseValidPort(catalogItem?.runningPort) ??
+    parseValidPort(catalogMeta?.runningPort) ??
+    parseValidPort(catalogMeta?.running_port) ??
+    parseValidPort(catalogMeta?.defaultWsPort);
+
+  if (explicit) return explicit;
+
+  if (isPesProduct(normalized)) {
+    return getSidecarRunningPort(normalized, 8765);
+  }
+  if (isMobileProduct(normalized, catalogItem || metadata)) {
+    return 55993;
+  }
+
+  if (normalized === "SA-CHAOS-CLASSIC" || normalized === "SA-CHAOS-SONIC") return 42069;
+  if (normalized === "SA-CHAOS-MOUNTAIN") return 34429;
+  if (normalized === "SA-CHAOS-DE" || normalized === "SA-CHAOS-VICECITY") return 55992;
+
+  return parseValidPort(fallbackPort) || 55992;
+}
+
 function normalizeCatalogItem(raw) {
   if (!raw || typeof raw !== "object") return null;
   const key = String(raw.product_key || raw.key || "").trim().toUpperCase();
   if (!key || key === UNKNOWN_PRODUCT_KEY) return null;
   const metadata = raw.metadata || raw.metadata_json || {};
+  const runningPort =
+    parseValidPort(raw.running_port) ??
+    parseValidPort(raw.runningPort) ??
+    parseValidPort(metadata.runningPort) ??
+    parseValidPort(metadata.running_port) ??
+    parseValidPort(metadata.defaultWsPort);
   return {
     id: raw.id ?? null,
     key,
@@ -133,6 +197,8 @@ function normalizeCatalogItem(raw) {
     effect_list_url: raw.effect_list_url || raw.effectListUrl || "",
     is_active: raw.is_active !== false,
     sort_order: Number(raw.sort_order ?? raw.sortOrder ?? 0),
+    running_port: runningPort,
+    runningPort,
     isPes: Boolean(metadata.isPes || String(raw.category || "").toLowerCase() === "pes"),
     pesProductId: metadata.pesProductId || undefined,
     metadata,
@@ -1389,9 +1455,17 @@ export class LocalConfigHandler {
           etag: req.body?.etag || null,
           source: "api_sync",
         });
+        const cfg = this.getConfig();
+        const activeProd = this.getProductCode();
+        const applied = this.applyActiveProductPort(activeProd, cfg);
+        if (applied?.portChanged) {
+          this.writeJSON(this.configPath, cfg);
+          this.emitUpdate("config", { source: "products-sync-port", config: cfg, product: activeProd });
+        }
         return res.json({
           status: "success",
           count: synced.length,
+          runningPort: applied?.runningPort || null,
           fetched_at: dynamicCatalogMeta.fetched_at,
           etag: dynamicCatalogMeta.etag,
         });
@@ -3061,8 +3135,9 @@ export class LocalConfigHandler {
 
       if (req.body["port"] != undefined) {
         let value = parseInt(req.body["port"], 10);
-        if (!Number.isNaN(value)) {
+        if (!Number.isNaN(value) && value >= 1024 && value <= 65535) {
           general.GUIWebsocketPort = value;
+          this.applyActiveProductPort(prevProduct, config, { explicitPort: value });
         }
       }
 
@@ -6434,6 +6509,47 @@ export class LocalConfigHandler {
     return { synced: true, productKey, updatedAt: response?.data?.data?.updated_at || null };
   }
 
+  applyActiveProductPort(productKey, config = null, { metadata = null, explicitPort = null } = {}) {
+    const normalized = normalizeProductKey(productKey);
+    const catalogItem = dynamicProductMap.get(normalized) || null;
+    const label = catalogItem?.short_name || catalogItem?.title || normalized;
+    const prevPort = Number(config?.General?.GUIWebsocketPort || GeneralConfig?.General?.GUIWebsocketPort || 0);
+    const targetPort =
+      parseValidPort(explicitPort) ??
+      resolveProductRunningPort(normalized, metadata, prevPort);
+
+    const isSidecar = isPesProduct(normalized);
+    const isMobile = !isSidecar && isMobileProduct(normalized, catalogItem || metadata);
+
+    if (config) {
+      if (!config.General) config.General = {};
+      config.General.GUIWebsocketPort = targetPort;
+    }
+    if (GeneralConfig?.General) {
+      GeneralConfig.General.GUIWebsocketPort = targetPort;
+    }
+
+    if (isSidecar) {
+      // Sidecar owns its own WebSocket port (default 8765 or product running_port)
+      global.wsServerInstance?.setActivePort?.(null, label);
+      global.mobileBridge?.stop?.();
+    } else if (isMobile) {
+      // Mobile TCP bridge owns its port (default 55993 or product running_port)
+      global.wsServerInstance?.setActivePort?.(null, label);
+      global.mobileBridge?.setPort?.(targetPort);
+    } else {
+      // Standard game profile: bind Electron WebSocket server exclusively to this game's running_port
+      global.mobileBridge?.stop?.();
+      global.wsServerInstance?.setActivePort?.(targetPort, label);
+    }
+
+    return {
+      runningPort: targetPort,
+      transport: isSidecar ? "sidecar" : isMobile ? "mobile_tcp" : "ws_server",
+      portChanged: prevPort !== targetPort,
+    };
+  }
+
   async switchProduct(newProductRaw, { force = false, metadata = null } = {}) {
     if (metadata && typeof metadata === "object") {
       upsertDynamicProductMetadata({ ...metadata, product_key: metadata.product_key || metadata.key || newProductRaw });
@@ -6463,12 +6579,22 @@ export class LocalConfigHandler {
     const currentProduct = this.getProductCode();
 
     if (currentProduct === newProduct) {
+      const applied = this.applyActiveProductPort(newProduct, config, { metadata });
+      if (applied?.portChanged) {
+        this.writeJSON(this.configPath, config);
+        this.emitUpdate("config", { source: "switch-product-port", config, product: newProduct });
+      }
       if (targetPesId && pesLicenseService.isProductVerified(targetPesId)) {
         pesEngineService.startProduct(targetPesId).catch((err) => {
           console.warn(`[LocalConfig] Ensure sidecar (${targetPesId}) running warning:`, err?.message || err);
         });
       }
-      return { status: "success", product: newProduct, message: `Sudah berada di produk ${newProduct}` };
+      return {
+        status: "success",
+        product: newProduct,
+        runningPort: applied?.runningPort || config.General?.GUIWebsocketPort || null,
+        message: `Sudah berada di produk ${newProduct}`,
+      };
     }
 
     console.log(`[LocalConfig] Switching multi-product from ${currentProduct} to ${newProduct}...`);
@@ -6543,10 +6669,11 @@ export class LocalConfigHandler {
       this.writeJSON(this.excludedEffectsPath, []);
     }
 
-    // 3. Perbarui konfigurasi
+    // 3. Perbarui konfigurasi & terapkan running port sesuai profil game aktif (atau Sidecar)
     if (!config.General) config.General = {};
     config.General.Product = newProduct;
     this.productCode = newProduct;
+    const appliedPort = this.applyActiveProductPort(newProduct, config, { metadata });
     this.ensureConfigShape(config);
     this.writeJSON(this.configPath, config);
 
@@ -6603,6 +6730,8 @@ export class LocalConfigHandler {
     return {
       status: "success",
       product: newProduct,
+      runningPort: appliedPort?.runningPort || config.General?.GUIWebsocketPort || null,
+      transport: appliedPort?.transport || "ws_server",
       message: `Berhasil beralih ke produk ${newProduct}. Konfigurasi tersimpan terpisah.`,
     };
   }
