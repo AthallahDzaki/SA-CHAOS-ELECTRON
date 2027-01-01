@@ -458,6 +458,14 @@ export class CustomTikTokConnector {
       this._dispatch("roomUser", data);
     });
 
+    // Hanya untuk penerus event lokal (live-event-relay.js); pipeline SA-CHAOS tidak memakainya.
+    for (const type of ["follow", "share", "member", "superFan", "superFanJoin"]) {
+      conn.on(type, (data) => {
+        if (generation !== this._generationId || this._disposed) return;
+        this._dispatch(type, data);
+      });
+    }
+
     conn.on("streamEnd", () => {
       if (generation !== this._generationId || this._disposed) return;
       console.info(`[CustomTikTokConnector] Stream @${this.targetUsername} telah berakhir.`);

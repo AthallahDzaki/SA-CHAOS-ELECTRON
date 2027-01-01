@@ -5,6 +5,7 @@ import http from 'node:http';
 import {
   verifyConnectTicket,
   requestAndVerifyConnectTicket,
+  evaluateLegacyV1LiveAccess,
   setConnectTicketPublicKey,
 } from '../main/server/connect-ticket-verifier.js';
 
@@ -154,5 +155,51 @@ test('Electron Connect-Ticket Enforcement Suite', async (t) => {
     assert.equal(res.allowed, true);
     assert.equal(res.code, 'OK');
     assert.equal(res.target, 'streamer_bound');
+  });
+
+  await t.test('8. Pre-V2 release: evaluateLegacyV1LiveAccess allows V1 without V2 session, checks V1 owner mismatch, and defers to V2 when V2 session active', () => {
+    // V1 with no V2 session and no owner yet -> allowed
+    const v1Open = evaluateLegacyV1LiveAccess({
+      target: '@v1_user',
+      authSession: { user: null, accessToken: null },
+      legacyV1Session: null,
+    });
+    assert.equal(v1Open?.allowed, true);
+    assert.equal(v1Open?.code, 'OK_LEGACY_V1');
+
+    // V1 with known owner and matching target -> allowed
+    const v1Match = evaluateLegacyV1LiveAccess({
+      target: '@V1_User',
+      authSession: { user: null, accessToken: null },
+      legacyV1Session: { validated: true, owner: 'v1_user' },
+    });
+    assert.equal(v1Match?.allowed, true);
+    assert.equal(v1Match?.code, 'OK_LEGACY_V1');
+
+    // V1 with known owner and different target -> blocked with TIKTOK_MISMATCH
+    const v1Mismatch = evaluateLegacyV1LiveAccess({
+      target: '@intruder',
+      authSession: { user: null, accessToken: null },
+      legacyV1Session: { validated: true, owner: 'v1_user' },
+    });
+    assert.equal(v1Mismatch?.allowed, false);
+    assert.equal(v1Mismatch?.code, 'TIKTOK_MISMATCH');
+
+    // Active V2 session -> returns null (caller must enforce EdDSA connect-ticket)
+    const v2Active = evaluateLegacyV1LiveAccess({
+      target: '@v1_user',
+      authSession: { user: { id: 1 }, accessToken: 'jwt-123' },
+      legacyV1Session: { validated: true, owner: 'v1_user' },
+    });
+    assert.equal(v2Active, null);
+
+    // Explicit strict V2 flag -> returns null even without V2 session
+    const v2Strict = evaluateLegacyV1LiveAccess({
+      target: '@v1_user',
+      authSession: { user: null, accessToken: null },
+      legacyV1Session: { validated: true, owner: 'v1_user' },
+      requireV2ConnectTicket: true,
+    });
+    assert.equal(v2Strict, null);
   });
 });

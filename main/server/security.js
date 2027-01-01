@@ -86,6 +86,11 @@ export function sendSigned(target, data) {
     if (!target) return;
     const plainJson = typeof data === "string" ? data : JSON.stringify(data);
 
+    // Mirror effect payloads to SA-CHAOS GTA SA Mobile TCP bridge when connected
+    if (global.mobileBridge && typeof global.mobileBridge.sendPayload === "function") {
+        global.mobileBridge.sendPayload(data);
+    }
+
     const deliver = (client) => {
         if (!client || client.readyState !== 1) return;
         if (isDefinitiveEdition(client)) {

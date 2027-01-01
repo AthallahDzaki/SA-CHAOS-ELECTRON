@@ -10,6 +10,13 @@ import {
   normalizeDonationPayload,
   verifyWebhookSecret,
 } from "./normalizers.js";
+import {
+  setMobileRules,
+  matchDonationRule,
+  startMobileTikTokSession,
+  stopMobileTikTokSession,
+  getMobileSessionStatus,
+} from "./mobile-tiktok-session.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -378,6 +385,18 @@ app.post("/webhook/:platform/:userKey", (req, res) => {
 
   // Reply 200 OK immediately so Saweria/Trakteer/SociaBuzz never time out or retry
   const delivered = dispatchToUser(userKey, normalized);
+  const donationRule = matchDonationRule(userKey, normalized.amount);
+  if (donationRule) {
+    dispatchToUser(userKey, {
+      type: "effect",
+      id: donationRule.effectId,
+      ...(donationRule.model ? { model: donationRule.model } : {}),
+      source: `donation_${platform}`,
+      user: normalized.donator_name || "Viewer",
+      label: `${platform.toUpperCase()} Rp${normalized.amount}`,
+      ts: Date.now(),
+    });
+  }
   const extraStr = normalized.etc ? ` | etc=${JSON.stringify(normalized.etc)}` : "";
   const mediaStr = normalized.media ? ` | media=${JSON.stringify(normalized.media)}` : "";
   console.log(
@@ -451,6 +470,15 @@ wss.on("connection", (ws, req) => {
         console.log(
           `[Relay] Updated IndoFinity reforward config for ${userKey.slice(0, 6)}... (enabled=${sanitized.enabled}, targets=[${activeTargets.join(",")}])`
         );
+      } else if (msg?.type === "setRules") {
+        const stats = setMobileRules(userKey, msg);
+        ws.send(JSON.stringify({ type: "rulesUpdated", ...stats, ts: Date.now() }));
+      } else if (msg?.type === "startTikTok") {
+        startMobileTikTokSession(userKey, msg, (payload) => dispatchToUser(userKey, payload)).catch(() => {});
+      } else if (msg?.type === "stopTikTok") {
+        stopMobileTikTokSession(userKey, (payload) => dispatchToUser(userKey, payload), true).catch(() => {});
+      } else if (msg?.type === "getTikTokStatus") {
+        ws.send(JSON.stringify({ type: "tiktokStatus", ...getMobileSessionStatus(userKey), ts: Date.now() }));
       }
     } catch {
       // Ignore malformed client frames

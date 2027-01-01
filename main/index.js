@@ -18,6 +18,7 @@ import { StartServer } from './server/index.js';
 import { setupIpcHandlers } from './ipc-handlers.js';
 import { GeneralConfig } from './server/shared.js';
 import { pesEngineService } from './pes/pesEngineService.js';
+import { initElectronTamperMonitor, stopElectronTamperMonitor } from './security/tamperReporter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -212,13 +213,14 @@ if (!gotTheLock) {
     setupIpcHandlers(ipcMain, mainWindow, getActivePort);
     createWindow();
     createTray();
+    initElectronTamperMonitor(mainWindow);
     
     // Start the SA-CHAOS background server
     StartServer().then((port) => {
       activePort = port;
       // Load the React app from the local express server only after server is fully started
       if (mainWindow) {
-        mainWindow.loadURL(`http://localhost:${port}/index.html`);
+        mainWindow.loadURL(`http://localhost:${port}/v2`);
         checkBlockedPorts(mainWindow);
       }
     }).catch(console.error);
@@ -229,13 +231,33 @@ if (!gotTheLock) {
   });
 }
 
-app.on('before-quit', () => {
+let pesCleanupStarted = false;
+let pesCleanupDone = false;
+app.on('before-quit', (event) => {
+  stopElectronTamperMonitor();
   if (global.TikTokProviderManager && typeof global.TikTokProviderManager.dispose === 'function') {
     global.TikTokProviderManager.dispose();
   }
-  pesEngineService.dispose().catch((err) => {
-    console.warn('[Main] Error disposing PES engine service on quit:', err?.message || err);
-  });
+  // Cleanup already finished (this is the re-triggered quit) → let it proceed.
+  if (pesCleanupDone) return;
+  // Hold the quit until the sidecar (and its PyInstaller child) is actually killed;
+  // otherwise the process exits before taskkill runs and the sidecar is orphaned.
+  event.preventDefault();
+  if (pesCleanupStarted) return;
+  pesCleanupStarted = true;
+  const forceExit = setTimeout(() => {
+    pesCleanupDone = true;
+    app.exit(0);
+  }, 4000);
+  pesEngineService.dispose()
+    .catch((err) => {
+      console.warn('[Main] Error disposing PES engine service on quit:', err?.message || err);
+    })
+    .finally(() => {
+      clearTimeout(forceExit);
+      pesCleanupDone = true;
+      app.quit();
+    });
 });
 
 app.on('window-all-closed', () => {

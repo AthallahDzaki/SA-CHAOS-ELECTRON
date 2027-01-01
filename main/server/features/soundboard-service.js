@@ -217,7 +217,7 @@ export class SoundboardService {
     this.persist();
     return {
       ...next,
-      audioUrl: `/config/soundboard/audio/${encodeURIComponent(next.id)}`,
+      audioUrl: next.remoteUrl || `/config/soundboard/audio/${encodeURIComponent(next.id)}`,
     };
   }
 

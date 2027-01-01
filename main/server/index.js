@@ -30,6 +30,7 @@ import {
 import { verifyTokenOwner } from "./indofinity.js";
 import { startHeartbeat, getLatestHeartbeatData } from "./heartbeat.js";
 import { startMobileBridge } from "./mobile-bridge.js";
+import { liveEventRelay } from "./live-event-relay.js";
 
 import {
   sleep,
@@ -217,6 +218,9 @@ async function StartServer() {
 
   // Start TCP bridge for SA-CHAOS GTA SA Mobile (libSAChaos.so via adb reverse / LAN)
   global.mobileBridge = startMobileBridge(55993);
+
+  // Teruskan event TikTok LIVE ke aplikasi lokal seperti KotaLive (ws://127.0.0.1:62025/)
+  liveEventRelay.start();
 
   // Initialize the 30-second heartbeat to check IndoFinity / TikTok live status & owner
   startHeartbeat({ wsServer, intervalMs: 30000 });

@@ -15,7 +15,7 @@ import {
 } from './server/p2p/index.js';
 import { pesLicenseService } from './pes/pesLicenseService.js';
 import { pesEngineService } from './pes/pesEngineService.js';
-import { getRegistrySnapshot } from './pes/pesRegistry.js';
+import { getRegistrySnapshot } from './pes/sidecarRegistry.js';
 
 export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
   const resolvePort = () => (typeof getPort === 'function' ? getPort() : (getPort || 9001));
@@ -358,7 +358,8 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
 
   ipcMain.handle('pes:verify-login', async (_event, payload) => {
     const owner = typeof payload === 'string' ? payload : payload?.owner;
-    return await pesLicenseService.verifyLogin(owner);
+    const product = typeof payload === 'object' && payload ? (payload.product || payload.productId || '') : '';
+    return await pesLicenseService.verifyLogin(owner, product);
   });
 
   ipcMain.handle('pes:verify-product', async (_event, payload) => {
@@ -427,7 +428,7 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
   ipcMain.handle('pes:select-sidecar-dir', async () => {
     const win = global.mainWindowInstance || mainWindow;
     const result = await dialog.showOpenDialog(win, {
-      title: 'Pilih Folder Sidecar SA CHAOS PES',
+      title: 'Pilih Folder Sidecar SA CHAOS',
       properties: ['openDirectory'],
     });
     if (!result.canceled && result.filePaths.length > 0) {
@@ -439,10 +440,11 @@ export function setupIpcHandlers(ipcMain, mainWindow, getPort) {
 
   ipcMain.handle('pes:select-game-exe', async (_event, productId) => {
     const win = global.mainWindowInstance || mainWindow;
+    const isDownhill = String(productId || '').toLowerCase().includes('downhill');
     const result = await dialog.showOpenDialog(win, {
-      title: 'Pilih Executable Game PES',
+      title: isDownhill ? 'Pilih Executable Game Downhill Revived (dhd.exe)' : 'Pilih Executable Game',
       properties: ['openFile'],
-      filters: [{ name: 'PES Executable', extensions: ['exe'] }],
+      filters: [{ name: isDownhill ? 'Downhill Executable' : 'Game Executable', extensions: ['exe'] }],
     });
     if (!result.canceled && result.filePaths.length > 0) {
       const exePath = result.filePaths[0];

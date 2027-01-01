@@ -37,6 +37,8 @@ import {
   normalizeTikTokEvent,
 } from "../main/server/custom-tiktok-connector.js";
 import { TikTokProviderManager } from "../main/server/tiktok-provider-manager.js";
+import { TikTok } from "../main/server/tiktok.js";
+import { LocalConfigHandler } from "../main/server/local-config.js";
 import {
   isAllowedSignerUrl,
   refreshSigningServers,
@@ -55,28 +57,27 @@ function createMockJwt(payload) {
 const allowAllTickets = async ({ target }) => ({ allowed: true, code: "OK", target });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Test Suite A: Default SA-CHAOS Signer & IndoFinity Fallback Invariant
+// Test Suite A: Default IndoFinity Provider Invariant (V1-safe fallback)
 // ─────────────────────────────────────────────────────────────────────────────
-test("A. Default Provider Invariant: SA-CHAOS Signer is default and IndoFinity is fallback", async (t) => {
+test("A. Default Provider Invariant: IndoFinity is default and switching to Custom Beta cleans up safely", async (t) => {
   if (GeneralConfig?.Tiktok) delete GeneralConfig.Tiktok.Provider;
   if (GeneralConfig?.General) delete GeneralConfig.General.TiktokProvider;
 
-  assert.equal(DEFAULT_PROVIDER, "custom_beta", "Default provider must be custom_beta (SA-CHAOS Signer)");
+  assert.equal(DEFAULT_PROVIDER, "indofinity", "Default provider must be indofinity (V1-safe fallback)");
   assert.equal(FALLBACK_PROVIDER, "indofinity", "Fallback provider must be indofinity");
 
   const manager = new TikTokProviderManager({ connectTicketEnforcer: allowAllTickets });
   await manager.initialize();
 
-  assert.equal(manager.getProvider(), "custom_beta", "Default initialized provider must be SA-CHAOS Signer");
+  assert.equal(manager.getProvider(), "indofinity", "Default initialized provider must be IndoFinity");
 
   const status = manager.getStatus();
-  assert.equal(status.selectedProvider, "custom_beta");
-  assert.equal(status.providerRole, "primary");
-  assert.equal(status.isCustomBeta, true);
+  assert.equal(status.selectedProvider, "indofinity");
+  assert.equal(status.isCustomBeta, false);
   assert.equal(status.autoFallbackEnabled, true);
   assert.equal(status.fallbackActive, false);
 
-  // Switching to IndoFinity fallback must clean up signer JWT & timers
+  // Switching to IndoFinity fallback must keep signer JWT & timers clean
   await manager.setProvider(TIKTOK_PROVIDERS.INDOFINITY, { saveConfig: false });
   assert.equal(manager.getProvider(), "indofinity");
   assert.equal(manager.signerTokenManager.cachedJwt, null);
@@ -616,6 +617,9 @@ test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind v
     disconnect: () => {},
   });
 
+  const prevProvider = GeneralConfig.Tiktok?.Provider;
+  if (GeneralConfig.Tiktok) GeneralConfig.Tiktok.Provider = TIKTOK_PROVIDERS.CUSTOM_BETA;
+
   global.tokenOwner = "fallback_streamer";
   await manager.initialize();
 
@@ -638,7 +642,12 @@ test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind v
 
   manager.dispose();
 
-  // Security check: Bind/Connect-Ticket violation MUST NOT bypass via fallback
+  // Security check: Bind/Connect-Ticket violation MUST NOT bypass via fallback (V2 session active)
+  global.saChaosAuthSession = {
+    user: { id: 99, username: "v2_bound_user" },
+    accessToken: "v2-jwt-token",
+    tiktok_username: "different_bound_account",
+  };
   let fallbackCalledOnBindBlock = 0;
   const blockedManager = new TikTokProviderManager({
     authSessionManager: auth,
@@ -664,6 +673,12 @@ test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind v
   assert.equal(fallbackCalledOnBindBlock, 0);
   assert.equal(blockedManager.lastConnectBlockError?.code, "TIKTOK_MISMATCH");
 
+  if (GeneralConfig.Tiktok) {
+    if (prevProvider === undefined) delete GeneralConfig.Tiktok.Provider;
+    else GeneralConfig.Tiktok.Provider = prevProvider;
+  }
+  delete global.saChaosAuthSession;
+  delete global.tokenOwner;
   blockedManager.dispose();
   try {
     if (fs.existsSync(testStoragePath)) fs.unlinkSync(testStoragePath);
@@ -673,7 +688,7 @@ test("I. Auto-Fallback: SA-CHAOS Signer failure falls back to IndoFinity, bind v
 // ─────────────────────────────────────────────────────────────────────────────
 // Test Suite J: Legacy V1 Token Mode vs V2 Connect-Ticket Enforcement
 // ─────────────────────────────────────────────────────────────────────────────
-test("J. Legacy V1 Token Mode: validated V1 token works without V2 JWT while preserving owner check, V2 session always enforces connect-ticket", async () => {
+test("J. Legacy V1 Mode (Pre-V2): V1 allowed before & after token validation while preserving owner check, V2 session always enforces connect-ticket", async () => {
   let v2TicketCalls = 0;
   const manager = new TikTokProviderManager({
     connectTicketEnforcer: async () => {
@@ -682,8 +697,16 @@ test("J. Legacy V1 Token Mode: validated V1 token works without V2 JWT while pre
     },
   });
 
-  // 1. Legacy V1 token validated, no V2 auth session -> matching owner allowed
+  // 0. Startup / pre-validation V1 mode (no V2 session, no legacyV1TokenSession yet) -> allowed without breaking V1
   global.saChaosAuthSession = { user: null, accessToken: null, tiktok_username: null };
+  delete global.legacyV1TokenSession;
+  delete global.tokenOwner;
+  const okV1Startup = await manager.enforceConnectTicket("@v1_streamer", "indofinity");
+  assert.equal(okV1Startup.allowed, true);
+  assert.equal(okV1Startup.code, "OK_LEGACY_V1");
+  assert.equal(v2TicketCalls, 0);
+
+  // 1. Legacy V1 token validated, no V2 auth session -> matching owner allowed
   global.legacyV1TokenSession = { validated: true, owner: "v1_streamer" };
   const okV1 = await manager.enforceConnectTicket("@v1_streamer", "indofinity");
   assert.equal(okV1.allowed, true);
@@ -702,9 +725,21 @@ test("J. Legacy V1 Token Mode: validated V1 token works without V2 JWT while pre
   assert.equal(v2Blocked.code, "TIKTOK_NOT_BOUND");
   assert.equal(v2TicketCalls, 1);
 
+  // 4. When SA_CHAOS_REQUIRE_V2_CONNECT_TICKET=true -> V2 connect-ticket is enforced even without V2 session
+  global.saChaosAuthSession = { user: null, accessToken: null, tiktok_username: null };
+  process.env.SA_CHAOS_REQUIRE_V2_CONNECT_TICKET = "true";
+  try {
+    const strictBlocked = await manager.enforceConnectTicket("@v1_streamer", "indofinity");
+    assert.equal(strictBlocked.allowed, false);
+    assert.equal(v2TicketCalls, 2);
+  } finally {
+    delete process.env.SA_CHAOS_REQUIRE_V2_CONNECT_TICKET;
+  }
+
   // Cleanup globals
   delete global.legacyV1TokenSession;
   delete global.saChaosAuthSession;
+  delete global.tokenOwner;
   manager.dispose();
 });
 
@@ -781,4 +816,85 @@ test("K. Remote Signing Servers: fetches from api.sa-chaos.id, enforces domain a
 
   manager.dispose();
   resetSigningServersRegistry();
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test Suite L: TikTokHandler.SetupTiktok() & LocalConfig V1 Pre-V2 Compatibility
+// ─────────────────────────────────────────────────────────────────────────────
+test("L. TikTokHandler.SetupTiktok() & LocalConfig allow V1 IndoFinity before V2 release without breaking changes", async () => {
+  const savedTiktok = { ...GeneralConfig.Tiktok };
+  const savedGeneral = { ...GeneralConfig.General };
+
+  try {
+    // 1. SetupTiktok() in V1 mode (no V2 auth session) MUST allow connectTikfinity()
+    GeneralConfig.Tiktok.TiktokEnable = true;
+    GeneralConfig.Tiktok.Provider = TIKTOK_PROVIDERS.INDOFINITY;
+    GeneralConfig.Tiktok.TiktokUseIndofinity = true;
+    GeneralConfig.Tiktok.TikfinityEnable = true;
+    GeneralConfig.Tiktok.TiktokUsername = "v1_indofinity_user";
+
+    global.saChaosAuthSession = { user: null, accessToken: null, tiktok_username: null };
+    delete global.legacyV1TokenSession;
+    delete global.tokenOwner;
+
+    let connectTikfinityCalls = 0;
+    const origConnect = TikTok.prototype.connectTikfinity;
+    const origPoll = TikTok.prototype.startIndofinityPolling;
+    TikTok.prototype.connectTikfinity = function () {
+      connectTikfinityCalls++;
+    };
+    TikTok.prototype.startIndofinityPolling = function () {};
+
+    try {
+      const handler = new TikTok(null, "{}");
+      assert.equal(connectTikfinityCalls, 1, "V1 IndoFinity SetupTiktok() must allow connectTikfinity without V2 login");
+      assert.equal(handler.providerManager.getProvider(), TIKTOK_PROVIDERS.INDOFINITY, "ProviderManager must stay synced to IndoFinity on V1 startup");
+
+      // 2. V1 owner mismatch MUST still block SetupTiktok()
+      global.legacyV1TokenSession = { validated: true, owner: "real_v1_owner" };
+      handler.SetupTiktok();
+      assert.equal(connectTikfinityCalls, 1, "V1 mismatched owner must block connectTikfinity");
+      assert.equal(handler.ownerMismatched, true);
+
+      // 3. Matching V1 owner clears mismatch and allows connectTikfinity()
+      global.legacyV1TokenSession = { validated: true, owner: "v1_indofinity_user" };
+      handler.SetupTiktok();
+      assert.equal(connectTikfinityCalls, 2, "Matching V1 owner must allow connectTikfinity");
+      assert.equal(handler.ownerMismatched, false);
+
+      // 4. Active V2 session without bound TikTok MUST block SetupTiktok()
+      global.saChaosAuthSession = { user: { id: 7, username: "v2_only" }, accessToken: "v2-jwt", tiktok_username: "" };
+      handler.SetupTiktok();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(connectTikfinityCalls, 2, "Active V2 session without bound TikTok must block IndoFinity connect");
+    } finally {
+      TikTok.prototype.connectTikfinity = origConnect;
+      TikTok.prototype.startIndofinityPolling = origPoll;
+    }
+
+    // 5. ensureConfigShape preserves existing V1 IndoFinity config (TiktokUseIndofinity=true, Provider=undefined)
+    const legacyCfg = {
+      General: {},
+      Tiktok: { TiktokUseIndofinity: true },
+    };
+    LocalConfigHandler.prototype.ensureConfigShape.call({}, legacyCfg);
+    assert.equal(legacyCfg.Tiktok.Provider, TIKTOK_PROVIDERS.INDOFINITY, "Existing V1 IndoFinity config must not be silently switched to custom_beta");
+
+    // 6. verifyLiveConnect allows V1 when no V2 session is active
+    global.saChaosAuthSession = { user: null, accessToken: null, tiktok_username: null };
+    global.legacyV1TokenSession = { validated: true, owner: "v1_indofinity_user" };
+    const fakeLocalCfg = { authSession: global.saChaosAuthSession };
+    const v1Verify = await LocalConfigHandler.prototype.verifyLiveConnect.call(fakeLocalCfg, {
+      target: "@v1_indofinity_user",
+      connector: "indofinity",
+    });
+    assert.equal(v1Verify.allowed, true);
+    assert.equal(v1Verify.code, "OK_LEGACY_V1");
+  } finally {
+    Object.assign(GeneralConfig.Tiktok, savedTiktok);
+    Object.assign(GeneralConfig.General, savedGeneral);
+    delete global.legacyV1TokenSession;
+    delete global.saChaosAuthSession;
+    delete global.tokenOwner;
+  }
 });

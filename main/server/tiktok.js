@@ -5,7 +5,7 @@ import { SendTheEffect, GenerateRandom, vehicleName, randomNess, getExcludedEffe
 import { sendSigned } from "./security.js";
 import { pesEngineService } from "../pes/pesEngineService.js";
 import { pesLicenseService } from "../pes/pesLicenseService.js";
-import { normalizePesProductId, isActionAllowedForProduct } from "../pes/pesRegistry.js";
+import { normalizePesProductId, isActionAllowedForProduct } from "../pes/sidecarRegistry.js";
 import { eVotingMode, ePickedVote, GeneralConfig, readJson, writeJson, APP_DATA_ROOT, OFFICIAL_USER_AGENT } from "./shared.js";
 import fs from "fs";
 import path from "path";
@@ -15,10 +15,27 @@ import { exclusiveManager } from "./exclusive.js";
 import { initializeGlobalTikTokProviderManager } from "./tiktok-provider-manager.js";
 import { TIKTOK_PROVIDERS } from "./tiktok-constants.js";
 import { createCustomSignerApiClient } from "./custom-tiktok-connector.js";
+import { liveEventRelay } from "./live-event-relay.js";
 import { requestAndVerifyConnectTicket, evaluateLegacyV1LiveAccess } from "./connect-ticket-verifier.js";
 
 let internal_Config = GeneralConfig.Tiktok;
 export let TikTokGatewayStatus = "Disconnected";
+
+export function resolveSidecarDurationSeconds(rawDur, productId = "") {
+    const num = Number(rawDur || 0);
+    if (!Number.isFinite(num) || num <= 0) {
+        return 0;
+    }
+    const normProduct = normalizePesProductId(productId);
+    if (normProduct === "downhill") {
+        // Downhill accepts 0..60 seconds (float); Gift Config stores ms (e.g. 220, 700, 2500, 5000).
+        // Any value > 60 cannot be seconds for Downhill and is treated as milliseconds.
+        const sec = num > 60 ? Number((num / 1000).toFixed(2)) : num;
+        return Math.min(60, Math.max(0, sec));
+    }
+    // PES Gift Config stores duration in ms if >= 1000, or seconds if < 1000.
+    return num >= 1000 ? Math.round(num / 1000) : num;
+}
 
 const YOUTUBE_VIDEO_ID_REGEX = /^[A-Za-z0-9_-]{11}$/;
 const YOUTUBE_ID_CHUNK_REGEX = /^[A-Za-z0-9_-]+$/;
@@ -667,6 +684,13 @@ class TikTokHandler {
         return null;
     }
 
+    getActiveSidecarProductId() {
+        return (
+            pesEngineService.activeProduct ||
+            normalizePesProductId(GeneralConfig?.General?.Product || "")
+        );
+    }
+
     parseSpecialEffect(raw) {
         let text = String(raw || "").trim();
         if (text === "") {
@@ -687,12 +711,23 @@ class TikTokHandler {
             };
         }
 
-        let immuneValue = this.extractPrefixedValue(text, [
-            "immune",
-            "immunity",
-            "kebal",
-        ]);
-        if (immuneValue != null || text.toLowerCase() === "immune" || text.toLowerCase() === "immunity" || text.toLowerCase() === "kebal") {
+        const activeSidecarProduct = this.getActiveSidecarProductId();
+        const isProductEffectKebal =
+            text.toLowerCase() === "kebal" &&
+            activeSidecarProduct &&
+            isActionAllowedForProduct(activeSidecarProduct, "kebal");
+
+        let immuneValue = isProductEffectKebal
+            ? null
+            : this.extractPrefixedValue(text, [
+                "immune",
+                "immunity",
+                "kebal",
+            ]);
+        if (
+            !isProductEffectKebal &&
+            (immuneValue != null || text.toLowerCase() === "immune" || text.toLowerCase() === "immunity" || text.toLowerCase() === "kebal")
+        ) {
             return {
                 type: "immune",
                 isImmune: true,
@@ -1045,32 +1080,29 @@ class TikTokHandler {
             payload.id = "effect_" + payload.id;
         }
 
-        // Forward to SA CHAOS PES Series sidecar (ws://127.0.0.1:8765) when a PES product is active
-        const activePesProduct =
-            pesEngineService.activeProduct ||
-            normalizePesProductId(GeneralConfig?.General?.Product || "");
+        // Forward to sidecar (ws://127.0.0.1:8765) when a sidecar game (PES / Downhill) is active
+        const activePesProduct = this.getActiveSidecarProductId();
         const rawAction = String(effect.pesAction || effect.id || effect.description || "")
             .replace(/^effect_/i, "")
             .trim()
             .toLowerCase();
 
         if (activePesProduct && rawAction && isActionAllowedForProduct(activePesProduct, rawAction)) {
-            // Enforce TikTok Live Owner Lock: connected Live username must match licensed PES owner
+            const productTag = activePesProduct === "downhill" ? "DOWNHILL" : "PES";
+            // Enforce TikTok Live Owner Lock: connected Live username must match licensed owner
             const pesLicState = pesLicenseService.getState();
             const liveUser = String(global.currentLiveUser || this.indofinityStatus?.uniqueId || "").trim();
             if (liveUser && pesLicState.owner) {
                 const ownerCheck = verifyTokenOwner(pesLicState.owner, liveUser);
                 if (!ownerCheck.match) {
                     console.warn(
-                        `[PES OWNER LOCK] Efek [${rawAction}] diblokir: akun TikTok Live (@${liveUser}) tidak cocok dengan pemilik lisensi PES (@${pesLicState.owner}).`
+                        `[${productTag} OWNER LOCK] Efek [${rawAction}] diblokir: akun TikTok Live (@${liveUser}) tidak cocok dengan pemilik lisensi (@${pesLicState.owner}).`
                     );
                     return;
                 }
             }
 
-            const rawDur = Number(effect.duration || 0);
-            // SA-CHAOS Gift Config stores duration in ms if >= 1000, or seconds if < 1000
-            const durationSec = rawDur >= 1000 ? Math.round(rawDur / 1000) : (rawDur > 0 ? rawDur : 0);
+            const durationSec = resolveSidecarDurationSeconds(effect.duration, activePesProduct);
             const pesRes = pesEngineService.sendEffect({
                 productId: activePesProduct,
                 action: rawAction,
@@ -1083,7 +1115,7 @@ class TikTokHandler {
                 gift_name: effect.gift_name || effect.giftName || effect.custom_label || effect.name || "",
             });
             if (!pesRes.ok) {
-                console.warn(`[PES Dispatch] Gagal mengirim efek [${rawAction}] ke ${activePesProduct.toUpperCase()}: ${pesRes.message}`);
+                console.warn(`[${productTag} Dispatch] Gagal mengirim efek [${rawAction}] ke ${activePesProduct.toUpperCase()}: ${pesRes.message}`);
             }
         }
 
@@ -1865,6 +1897,7 @@ class TikTokHandler {
                     global.featureHub.onTikTokGift({
                         uniqueId,
                         nickname,
+                        avatarUrl: data.profilePictureUrl || data.user?.profilePictureUrl || "",
                         giftId: data.giftId,
                         giftName: data.giftName || data.describe || data.gift?.name || "",
                         diamondCount: diamonds,
@@ -1962,14 +1995,30 @@ class TikTokHandler {
                         let special = this.parseSpecialEffect(gift.run_effect);
 
                         if (gift.run_effect === "random") {
-                            let effects = this.getEffectList();
-                            let excludedList = getExcludedEffects();
-                            let eligible = effects.filter((e) => !isEffectExcluded(e, excludedList));
-                            if (eligible.length === 0) eligible = effects;
-                            if (eligible && eligible.length > 0) {
-                                for (let r = 0; r < totalExecutions; r++) {
-                                    let randomIndex = randomNess(0, eligible.length - 1, this.rngInstance);
-                                    this.enqueueGiftEffect({ ...eligible[randomIndex], ...senderInfo, ...durationProp }, 1, true);
+                            if (this.getActiveSidecarProductId() === "downhill") {
+                                this.enqueueGiftEffect(
+                                    {
+                                        id: "random",
+                                        name: "Efek Acak (Random)",
+                                        description: "random",
+                                        pesAction: "random",
+                                        gift_name: giftName,
+                                        ...senderInfo,
+                                        ...durationProp,
+                                    },
+                                    totalExecutions,
+                                    false
+                                );
+                            } else {
+                                let effects = this.getEffectList();
+                                let excludedList = getExcludedEffects();
+                                let eligible = effects.filter((e) => !isEffectExcluded(e, excludedList));
+                                if (eligible.length === 0) eligible = effects;
+                                if (eligible && eligible.length > 0) {
+                                    for (let r = 0; r < totalExecutions; r++) {
+                                        let randomIndex = randomNess(0, eligible.length - 1, this.rngInstance);
+                                        this.enqueueGiftEffect({ ...eligible[randomIndex], ...senderInfo, ...durationProp }, 1, true);
+                                    }
                                 }
                             }
                         } else if (gift.run_effect === "immune" || (special && special.isImmune) || String(gift.run_effect || "").toLowerCase() === "immune") {
@@ -2016,7 +2065,7 @@ class TikTokHandler {
                                     console.log(`[TikTok Gift] Using fallback payload for gift '${gift.name}':`, findEffect);
                                 }
                                 if (findEffect != undefined) {
-                                    this.enqueueGiftEffect({ ...findEffect, ...senderInfo, ...durationProp }, totalExecutions, true);
+                                    this.enqueueGiftEffect({ ...findEffect, gift_name: giftName, ...senderInfo, ...durationProp }, totalExecutions, true);
                                 }
                             }
                         }
@@ -2161,6 +2210,7 @@ class TikTokHandler {
             } catch (err) {
                 return;
             }
+            if (!this.ownerMismatched) liveEventRelay.publish(wsData.event, wsData.data);
             if (wsData.event == "chat") {
                 this.onMessage(wsData.data);
             } else if (wsData.event == "gift") {
@@ -2173,6 +2223,8 @@ class TikTokHandler {
                 global.featureHub?.onTikTokRepost?.(wsData.data);
             } else if (wsData.event == "subscribe" || wsData.event == "superFan" || wsData.event == "sub") {
                 global.featureHub?.onTikTokSubscribe?.(wsData.data);
+            } else if (wsData.event == "emote" || wsData.event == "sticker") {
+                global.featureHub?.onTikTokSticker?.(wsData.data);
             } else if (donationPlatform.some(platform => wsData.event && wsData.event.includes(platform))) {
                 if (typeof global.claimDonationEffectOnce === "function" && !global.claimDonationEffectOnce(wsData.data)) {
                     console.log(`[IndoFinity Echo Skipped] Donasi sudah diproses oleh DonationRelay/Overlay.`);
@@ -2204,6 +2256,7 @@ class TikTokHandler {
         ws.on("close", () => {
             if (this.tiktokConnection === ws) {
                 this.tiktokConnection = null;
+                liveEventRelay.ended();
             }
             try {
                 ws.removeAllListeners();
@@ -2349,6 +2402,10 @@ class TikTokHandler {
                 global.featureHub?.onTikTokSubscribe?.(data);
             });
 
+            connection.on("emote", (data) => {
+                global.featureHub?.onTikTokSticker?.(data);
+            });
+
             connection.on("disconnected", () => {
                 console.log("[TikTokLiveConnection] Disconnected from TikTok LIVE chat.");
                 if (TikTokGatewayStatus !== "Disconnected") {
@@ -2379,6 +2436,7 @@ class TikTokHandler {
 
     SetupTiktok() {
         if (!internal_Config.TiktokEnable) {
+            liveEventRelay.ended();
             TikTokGatewayStatus = "Disconnected";
             if (this._tikfinityReconnectTimer) {
                 clearTimeout(this._tikfinityReconnectTimer);

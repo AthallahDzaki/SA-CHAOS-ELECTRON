@@ -28,7 +28,8 @@ import { globalTikTokAuthManager } from "./tiktok-auth-session.js";
 import { TikTokLiveMonitor } from "./tiktok-live-monitor.js";
 import { CustomTikTokConnector } from "./custom-tiktok-connector.js";
 import { GeneralConfig, writeJson, APP_DATA_ROOT } from "./shared.js";
-import { requestAndVerifyConnectTicket } from "./connect-ticket-verifier.js";
+import { liveEventRelay } from "./live-event-relay.js";
+import { requestAndVerifyConnectTicket, evaluateLegacyV1LiveAccess } from "./connect-ticket-verifier.js";
 import {
   getSigningServersMap,
   getSigningServersList,
@@ -98,6 +99,10 @@ export class TikTokProviderManager {
         this._startOfflineMonitoringIfNeeded();
       },
       onStatusChanged: (status, extra = {}) => {
+        if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA) {
+          if (status === CONNECTION_STATUS.CONNECTED) liveEventRelay.live(this.customConnector.targetUsername);
+          else liveEventRelay.ended();
+        }
         if (this.activeProvider === TIKTOK_PROVIDERS.CUSTOM_BETA && this.handler) {
           const connected = status === CONNECTION_STATUS.CONNECTED;
           if (connected) {
@@ -149,30 +154,30 @@ export class TikTokProviderManager {
     const auth = global.saChaosAuthSession || {};
     const legacyV1 = global.legacyV1TokenSession || null;
 
-    // Legacy V1 mode: user validated a V1 token via /config/validate-token and is not signed into V2 Auth.
-    // Still enforce legacy token owner match when present, without requiring a V2 JWT connect-ticket.
-    if (legacyV1?.validated && !auth.accessToken && !auth.user) {
-      if (legacyV1.owner) {
-        const cleanOwner = String(legacyV1.owner).trim().toLowerCase().replace(/^@+/, "");
-        const cleanTarget = String(targetUsername || "").trim().toLowerCase().replace(/^@+/, "");
-        if (cleanOwner && cleanTarget && cleanOwner !== cleanTarget) {
-          const mismatch = {
-            allowed: false,
-            code: "TIKTOK_MISMATCH",
-            message: `Target @${cleanTarget} tidak sesuai dengan pemilik token V1 (@${cleanOwner}).`,
-          };
-          this.lastConnectBlockError = {
-            ...mismatch,
-            target: targetUsername,
-            connector,
-            at: new Date().toISOString(),
-          };
-          this._emitStatusUpdate();
-          return mismatch;
-        }
+    // Pre-V2 release compatibility: allow V1 connections without V2 JWT when not signed into V2 Auth,
+    // while still enforcing V1 token owner match when an owner is known.
+    const legacyGate = evaluateLegacyV1LiveAccess({
+      target: targetUsername,
+      authSession: auth,
+      legacyV1Session: legacyV1,
+      fallbackOwner: global.tokenOwner || global.gameClientOwner || "",
+    });
+    if (legacyGate) {
+      if (!legacyGate.allowed) {
+        this.lastConnectBlockError = {
+          ...legacyGate,
+          target: targetUsername,
+          connector,
+          at: new Date().toISOString(),
+        };
+        this._emitStatusUpdate();
+        return legacyGate;
       }
       this.lastConnectBlockError = null;
-      return { allowed: true, code: "OK_LEGACY_V1", target: targetUsername };
+      if (global.saChaosAuthSession) {
+        global.saChaosAuthSession.lastConnectBlockError = null;
+      }
+      return legacyGate;
     }
 
     const result = await this.connectTicketEnforcer({
@@ -462,6 +467,9 @@ export class TikTokProviderManager {
         global.mainWindowInstance.webContents.send("tiktok:provider-status-changed", status);
       } catch {}
     }
+    try {
+      global.localConfigHandler?.scheduleRemoteStatePush?.(250);
+    } catch {}
   }
 
   /**
@@ -520,6 +528,7 @@ export class TikTokProviderManager {
 
       // 1. Safely stop the previous provider if switching
       if (prevProvider !== normalized) {
+        liveEventRelay.ended();
         await this._deactivateProvider(prevProvider);
       }
 
@@ -685,6 +694,7 @@ export class TikTokProviderManager {
     }
 
     const { type, data } = event;
+    liveEventRelay.publish(type, data);
     if (type === "chat" && typeof this.handler.onMessage === "function") {
       this.handler.onMessage(data);
     } else if (type === "gift" && typeof this.handler.onGift === "function") {

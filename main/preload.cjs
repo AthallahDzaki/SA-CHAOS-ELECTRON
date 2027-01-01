@@ -78,7 +78,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getRegistry: () => ipcRenderer.invoke('pes:get-registry'),
     getHwid: (forceRefresh = false) => ipcRenderer.invoke('pes:get-hwid', forceRefresh),
     getLicenseState: () => ipcRenderer.invoke('pes:get-license-state'),
-    verifyLogin: (owner) => ipcRenderer.invoke('pes:verify-login', { owner }),
+    verifyLogin: (owner, product = '') => ipcRenderer.invoke('pes:verify-login', { owner, product }),
     verifyProduct: (productId, owner) => ipcRenderer.invoke('pes:verify-product', { productId, owner }),
     logout: () => ipcRenderer.invoke('pes:logout'),
     getEngineState: () => ipcRenderer.invoke('pes:get-engine-state'),

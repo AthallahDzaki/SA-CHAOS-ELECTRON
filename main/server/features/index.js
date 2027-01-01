@@ -8,7 +8,11 @@ import { SubathonService } from "./subathon-service.js";
 import { YouTubeRequestService } from "./youtube-request-service.js";
 import { GiftUpdaterService } from "./gift-updater-service.js";
 import { ScreenService } from "./screen-service.js";
+import { TopGifterService } from "./top-gifter-service.js";
+import { FollowerEffectService } from "./follower-effect-service.js";
 import { ANGKRINGAN_KEY, buildAngkringanBoard, toAngkringanEvent } from "../../games/angkringan.js";
+import { globalTikTokObsStreamService } from "../tiktok-obs-stream.js";
+import { globalTikTokAuthManager } from "../tiktok-auth-session.js";
 
 /**
  * Central FeatureHub coordinating all 7 interactive streaming services
@@ -40,6 +44,12 @@ export class FeatureHub {
     this.youtube = new YouTubeRequestService({ localConfig, sseHub: this.sseHub });
     this.giftUpdater = new GiftUpdaterService({ localConfig, sseHub: this.sseHub });
     this.screen = new ScreenService({ localConfig, sseHub: this.sseHub });
+    this.topGifter = new TopGifterService({ localConfig, sseHub: this.sseHub });
+    this.followerEffect = new FollowerEffectService({
+      localConfig,
+      sseHub: this.sseHub,
+      onExecuteEffect: this.onExecuteEffect,
+    });
 
     this._lastSubathonRemotePush = 0;
     this.sseHub.addBroadcastListener((channel, eventType) => {
@@ -66,6 +76,10 @@ export class FeatureHub {
       donationOverlay: this.donationOverlay.getPublicState(),
       goal: this.goal.getPublicState(),
       screen: this.screen.getPublicState(),
+      topGifter: this.topGifter.getPublicState(),
+      followerEffect: this.followerEffect.getPublicState(),
+      tiktokProvider: global.TikTokProviderManager?.getStatus?.() || null,
+      obsStream: globalTikTokObsStreamService?.getStatus?.() || null,
     };
   }
 
@@ -159,6 +173,58 @@ export class FeatureHub {
         } else if (a === "stop") {
           this.screen.stopScreen(p.screenId || "all");
         }
+      } else if (f === "top_gifter") {
+        if (a === "reset") {
+          this.topGifter.resetSession();
+        } else if (a === "simulate") {
+          this.topGifter.recordGift({
+            uniqueId: String(p.uniqueId || "sultan_web"),
+            nickname: String(p.nickname || "SultanWeb"),
+            giftName: String(p.giftName || "Galaxy"),
+            coins: Math.max(1, Number(p.coins) || 100),
+            repeatCount: 1,
+          });
+        }
+      } else if (f === "follower_effect") {
+        if (a === "test") {
+          this.followerEffect.handleNewFollower({
+            uniqueId: String(p.uniqueId || "follower_web"),
+            nickname: String(p.nickname || "Follower Baru"),
+            force: true,
+          });
+        }
+      } else if (f === "tiktok") {
+        if (a === "set-signing-server" && p.signingServer) {
+          global.TikTokProviderManager?.setSigningServer?.(String(p.signingServer));
+        } else if (a === "retry-signer") {
+          await global.TikTokProviderManager?.retryPrimarySigner?.();
+        } else if (a === "reload-config") {
+          if (p.signingServer) {
+            global.TikTokProviderManager?.setSigningServer?.(String(p.signingServer));
+          }
+          global.TiktokHandler?.reloadConfigFromGeneral?.();
+        } else if (a === "login") {
+          await globalTikTokAuthManager?.openLoginWindow?.(global.mainWindowInstance);
+        } else if (a === "logout") {
+          await globalTikTokAuthManager?.clearSession?.();
+          global.TikTokProviderManager?.customConnector?.disconnect?.();
+        }
+      } else if (f === "obs_stream") {
+        if (a === "login") {
+          await globalTikTokObsStreamService?.loginBroadcastAccount?.(global.mainWindowInstance);
+        } else if (a === "logout") {
+          await globalTikTokObsStreamService?.logoutBroadcastAccount?.();
+        } else if (a === "catalog") {
+          await globalTikTokObsStreamService?.fetchCatalog?.();
+        } else if (a === "create") {
+          await globalTikTokObsStreamService?.createRoom?.({
+            title: p.title || "Live",
+            hashtagId: p.hashtagId || p.hashtag_id || null,
+            gameTagId: p.gameTagId || p.game_tag_id || null,
+          });
+        } else if (a === "end") {
+          await globalTikTokObsStreamService?.endRoom?.();
+        }
       }
       this.localConfig?.scheduleRemoteStatePush?.(80);
     } catch (err) {
@@ -203,6 +269,8 @@ export class FeatureHub {
         enabled: this.screen.config.enabled,
         screens: this.screen.config.screens,
       },
+      topGifter: { ...this.topGifter.config },
+      followerEffect: { ...this.followerEffect.config },
     };
   }
 
@@ -255,6 +323,12 @@ export class FeatureHub {
           this.screen.config.screens = sf.screen.screens;
         }
         this.screen.persist();
+      }
+      if (sf.topGifter && typeof sf.topGifter === "object") {
+        this.topGifter.saveConfig(sf.topGifter);
+      }
+      if (sf.followerEffect && typeof sf.followerEffect === "object") {
+        this.followerEffect.saveConfig(sf.followerEffect);
       }
     } catch (err) {
       console.warn("[FeatureHub] applyCloudSnapshot error:", err?.message || err);
@@ -388,6 +462,11 @@ export class FeatureHub {
     this.soundboard.handleEventTrigger("command", chatMeta.comment, `chat:${chatMeta.nickname}`);
     this.screen.handleEventTrigger("command", { matchValue: chatMeta.comment, user: chatMeta.nickname });
 
+    // Check if chat payload carries emotes/stickers
+    if (Array.isArray(rawData.emotes) && rawData.emotes.length > 0) {
+      this.onTikTokSticker(rawData);
+    }
+
     // 3. Feed TTS comment reader
     this.tts.handleTikTokComment(chatMeta);
   }
@@ -395,7 +474,7 @@ export class FeatureHub {
   /**
    * Called when a TikTok gift is finalized/counted (with delta repeatCount).
    */
-  onTikTokGift({ uniqueId = "", nickname = "", giftName = "", giftId = "", diamondCount = 0, repeatCount = 1 } = {}) {
+  onTikTokGift({ uniqueId = "", nickname = "", avatarUrl = "", giftName = "", giftId = "", diamondCount = 0, repeatCount = 1 } = {}) {
     const totalCoins = Math.max(0, (Number(diamondCount) || 0) * Math.max(1, Number(repeatCount) || 1));
     const user = nickname || uniqueId || "Gifter";
 
@@ -409,6 +488,14 @@ export class FeatureHub {
     if (totalCoins > 0) {
       this.goal.recordMetric("coins", totalCoins, { user, giftName });
       this.subathon.handleEvent("coins", totalCoins, user);
+      this.topGifter.recordGift({
+        uniqueId: uniqueId || user,
+        nickname: user,
+        avatarUrl,
+        giftName: giftName || (giftId ? `Gift #${giftId}` : "Gift"),
+        coins: totalCoins,
+        repeatCount,
+      });
     }
 
     this.soundboard.handleEventTrigger("gift", String(giftName || giftId || ""), `gift:${user}`);
@@ -425,11 +512,38 @@ export class FeatureHub {
   }
 
   onTikTokFollow(rawData) {
-    const user = rawData?.nickname || rawData?.uniqueId || "Follower";
+    const uniqueId = rawData?.uniqueId || rawData?.user?.uniqueId || "";
+    const user = rawData?.nickname || rawData?.user?.nickname || uniqueId || "Follower";
+    const avatarUrl = rawData?.profilePictureUrl || rawData?.user?.profilePictureUrl || "";
     this.goal.recordMetric("follow", 1, { user });
     this.subathon.handleEvent("follow", 1, user);
     this.soundboard.handleEventTrigger("follow", "", `follow:${user}`);
     this.screen.handleEventTrigger("follow", { user });
+    this.followerEffect.handleNewFollower({ uniqueId, nickname: user, avatarUrl });
+  }
+
+  onTikTokSticker(rawData) {
+    if (!rawData) return;
+    const uniqueId = rawData?.uniqueId || rawData?.user?.uniqueId || "";
+    const user = rawData?.nickname || rawData?.user?.nickname || uniqueId || "Viewer";
+    const emotes = Array.isArray(rawData.emotes)
+      ? rawData.emotes
+      : rawData.emote
+        ? [rawData.emote]
+        : [];
+    if (emotes.length > 0) {
+      for (const em of emotes) {
+        const stickerKey = String(
+          em?.emoteId || em?.emote?.emoteId || em?.id || em?.name || em?.emoteName || ""
+        ).trim();
+        this.soundboard.handleEventTrigger("sticker", stickerKey, `sticker:${user}`);
+      }
+    } else {
+      const stickerKey = String(
+        rawData?.emoteId || rawData?.stickerId || rawData?.stickerName || rawData?.name || ""
+      ).trim();
+      this.soundboard.handleEventTrigger("sticker", stickerKey, `sticker:${user}`);
+    }
   }
 
   onTikTokRepost(rawData) {
@@ -451,6 +565,8 @@ export class FeatureHub {
   onTikTokLiveConnected(username) {
     if (username) {
       this.giftUpdater.onTikTokLiveConnected(username);
+      this.topGifter.onLiveConnected(username);
+      this.followerEffect.resetSession();
     }
   }
 
@@ -506,6 +622,8 @@ export class FeatureHub {
           "youtube-request",
           "gift-updater",
           "screen",
+          "top-gifter",
+          "follower-effect",
         ],
       });
     });
@@ -518,6 +636,8 @@ export class FeatureHub {
     this.youtube.registerRoutes(router);
     this.giftUpdater.registerRoutes(router);
     this.screen.registerRoutes(router);
+    this.topGifter.registerRoutes(router);
+    this.followerEffect.registerRoutes(router);
 
     return router;
   }

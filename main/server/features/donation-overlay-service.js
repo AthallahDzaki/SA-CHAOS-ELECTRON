@@ -26,10 +26,15 @@ function formatRupiah(amount, prefix = "Rp") {
   return `${prefix}${num.toLocaleString("id-ID")}`;
 }
 
-function extractYoutubeStartFromUrl(rawUrl) {
-  const str = String(rawUrl || "");
-  const m = str.match(/[?&](?:t|start)=(\d+)/i);
-  return m && m[1] ? Math.max(0, Number(m[1]) || 0) : 0;
+// Accepts plain seconds ("65", "65s") and YouTube's h/m/s form ("1h2m3s", "1m5s").
+export function extractYoutubeStartFromUrl(rawUrl) {
+  const m = String(rawUrl || "").match(/[?&#](?:t|start)=([0-9hms]+)/i);
+  if (!m) return 0;
+  const value = m[1].toLowerCase();
+  if (/^\d+$/.test(value)) return Number(value);
+  const parts = value.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?$/);
+  if (!parts) return 0;
+  return Number(parts[1] || 0) * 3600 + Number(parts[2] || 0) * 60 + Number(parts[3] || 0);
 }
 
 function stripYoutubeUrls(text) {

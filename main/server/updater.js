@@ -13,7 +13,7 @@ import axios from 'axios';
 import AdmZip from 'adm-zip';
 import { SelectGTASA } from './utils.js';
 import { GeneralConfig, writeJson, APP_DATA_ROOT, OFFICIAL_USER_AGENT } from './shared.js';
-import { isPesProduct } from '../pes/pesRegistry.js';
+import { isPesProduct } from '../pes/sidecarRegistry.js';
 
 if (!global.autoUpdaterSyncStatus) {
     global.autoUpdaterSyncStatus = {
@@ -227,7 +227,8 @@ function isPesGameDirOrActive(targetPath) {
         return (
             fs.existsSync(path.join(targetPath, 'pes6.exe')) ||
             fs.existsSync(path.join(targetPath, 'pes2013.exe')) ||
-            fs.existsSync(path.join(targetPath, 'PES2021.exe'))
+            fs.existsSync(path.join(targetPath, 'PES2021.exe')) ||
+            fs.existsSync(path.join(targetPath, 'dhd.exe'))
         );
     } catch {
         return false;
@@ -682,7 +683,7 @@ export async function syncModViaAutoUpdaterOrFallback(gtaPath, options = {}) {
             error: null,
             updatedAt: Date.now()
         };
-        return { status: 'success', code: 0, logs: '', message: 'Skipped GTA AutoUpdater for PES Series.' };
+        return { status: 'success', code: 0, logs: '', message: 'Skipped GTA AutoUpdater for sidecar game.' };
     }
 
     const {

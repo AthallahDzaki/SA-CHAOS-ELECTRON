@@ -16,12 +16,62 @@ export function getConnectTicketPublicKey() {
   return bundledPublicKeyPem;
 }
 
+const INVISIBLE_HANDLE_CHARS_REGEX = /[\u200B-\u200D\uFEFF\u200E\u200F\u00A0]/g;
+const IGNORED_V1_OWNERS = new Set(["unknown", "none", "null", "undefined", "-"]);
+
 export function normalizeTikTokTarget(raw) {
   return String(raw || "")
+    .replace(INVISIBLE_HANDLE_CHARS_REGEX, "")
     .trim()
     .toLowerCase()
     .replace(/^@+/, "")
     .trim();
+}
+
+/**
+ * Pre-V2 release compatibility gate for Live TikTok Handler:
+ * - When a V2 auth session is active (or SA_CHAOS_REQUIRE_V2_CONNECT_TICKET=true),
+ *   returns `null` so callers MUST enforce EdDSA server-signed connect-tickets.
+ * - Otherwise (V1 legacy mode before V2 release), allows Live TikTok connections
+ *   without requiring V2 login, while still enforcing V1 token owner matching
+ *   whenever a V1 owner and explicit target are both present.
+ */
+export function evaluateLegacyV1LiveAccess({
+  target = "",
+  authSession = global.saChaosAuthSession || null,
+  legacyV1Session = global.legacyV1TokenSession || null,
+  fallbackOwner = "",
+  requireV2ConnectTicket = false,
+} = {}) {
+  const auth = authSession || {};
+  const isV2Session = Boolean(auth.accessToken || auth.user);
+  const strictV2Only =
+    requireV2ConnectTicket === true ||
+    String(process.env.SA_CHAOS_REQUIRE_V2_CONNECT_TICKET || "").toLowerCase() === "true";
+
+  if (isV2Session || strictV2Only) {
+    return null;
+  }
+
+  const rawOwner = normalizeTikTokTarget(legacyV1Session?.owner || fallbackOwner || "");
+  const cleanOwner = IGNORED_V1_OWNERS.has(rawOwner) ? "" : rawOwner;
+  const cleanTarget = normalizeTikTokTarget(target || "");
+
+  if (cleanOwner && cleanTarget && cleanOwner !== cleanTarget) {
+    return {
+      allowed: false,
+      code: "TIKTOK_MISMATCH",
+      message: `Target @${cleanTarget} tidak sesuai dengan pemilik token V1 (@${cleanOwner}).`,
+      legacyV1: true,
+    };
+  }
+
+  return {
+    allowed: true,
+    code: "OK_LEGACY_V1",
+    target: cleanTarget || cleanOwner || "",
+    legacyV1: true,
+  };
 }
 
 function base64UrlDecode(str) {

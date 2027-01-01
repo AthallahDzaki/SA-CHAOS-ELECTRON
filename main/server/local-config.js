@@ -48,6 +48,7 @@ import {
   resolveGtaAppDir,
   ensureAndRunGtaSerialGenerator,
 } from "./gta-serial-key.js";
+import { loadAndConvertPesLegacyFolder } from "../pes/pesMigrator.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,12 +79,11 @@ import {
   buildSaChaosEffectListForPes,
   getRegistrySnapshot,
   hydratePesProductsFromCatalog,
-} from "../pes/pesRegistry.js";
+} from "../pes/sidecarRegistry.js";
 import { pesLicenseService } from "../pes/pesLicenseService.js";
 import { pesEngineService } from "../pes/pesEngineService.js";
 import {
   ANGKRINGAN_KEY,
-  ANGKRINGAN_PRODUCT,
   buildAngkringanEffectList,
   withDefaultAngkringanGifts,
 } from "../games/angkringan.js";
@@ -165,7 +165,6 @@ export function hydrateDynamicProductCatalog(products = [], meta = {}) {
   }
 
   hydratePesProductsFromCatalog(list);
-  registerBuiltinProducts();
   dynamicCatalogMeta = {
     fetched_at: meta.fetched_at || meta.fetchedAt || new Date().toISOString(),
     etag: meta.etag || null,
@@ -193,14 +192,6 @@ export function upsertDynamicProductMetadata(rawProduct) {
   hydratePesProductsFromCatalog(Array.from(dynamicProductMap.values()));
   return item;
 }
-
-/** Game bawaan aplikasi. Tidak menimpa produk yang sudah datang dari server. */
-function registerBuiltinProducts() {
-  if (!dynamicProductMap.has(ANGKRINGAN_KEY)) {
-    upsertDynamicProductMetadata(ANGKRINGAN_PRODUCT);
-  }
-}
-registerBuiltinProducts();
 
 function resolveProductEffectUrl(productKey) {
   const normalizedKey = normalizeProductKey(productKey);
@@ -1198,6 +1189,130 @@ export class LocalConfigHandler {
       }
     });
 
+    router.post("/migrate-pes/preview", (req, res) => {
+      try {
+        const sourcePath = String(req.body?.sourcePath || req.body?.oldDataPath || "").trim();
+        const targetProduct = String(req.body?.targetProduct || "auto").trim();
+        if (!sourcePath) {
+          return res.status(400).json({ status: "error", message: "Path folder PES tidak boleh kosong." });
+        }
+        const existingImages = this.readJSON(this.giftImgPath, []);
+        const preview = loadAndConvertPesLegacyFolder({
+          sourcePath,
+          targetProduct,
+          existingGiftImages: Array.isArray(existingImages) ? existingImages : [],
+        });
+        return res.json({
+          status: "success",
+          resolvedDir: preview.resolvedDir,
+          detectedPesId: preview.detectedPesId,
+          targetPesId: preview.targetPesId,
+          targetProductKey: preview.targetProductKey,
+          targetProductName: preview.targetProductName,
+          foundFiles: preview.foundFiles,
+          gameExePath: preview.gameExePath || null,
+          tiktokPatch: preview.tiktokPatch,
+          stats: preview.stats,
+        });
+      } catch (e) {
+        return res.status(400).json({ status: "error", message: e.message });
+      }
+    });
+
+    router.post("/migrate-pes", (req, res) => {
+      try {
+        const sourcePath = String(req.body?.sourcePath || req.body?.oldDataPath || "").trim();
+        const targetProduct = String(req.body?.targetProduct || "auto").trim();
+        const applyTikTokConfig = req.body?.applyTikTokConfig !== false;
+        if (!sourcePath) {
+          return res.status(400).json({ status: "error", message: "Path folder PES tidak boleh kosong." });
+        }
+
+        const existingImages = this.readJSON(this.giftImgPath, []);
+        const converted = loadAndConvertPesLegacyFolder({
+          sourcePath,
+          targetProduct,
+          existingGiftImages: Array.isArray(existingImages) ? existingImages : [],
+        });
+
+        // 1. Save converted gifts to the target PES product's gift file (and active gifts.json if currently selected)
+        if (converted.foundFiles.gifts && converted.gifts.length > 0) {
+          const targetGiftsPath = this.getProductGiftsPath(converted.targetProductKey);
+          this.writeJSON(targetGiftsPath, converted.gifts);
+          if (this.getProductCode() === converted.targetProductKey) {
+            this.saveGifts(converted.gifts);
+          }
+        }
+
+        // 2. Merge gift images into gift-img.json
+        if (converted.giftImages.length > 0) {
+          this.writeJSON(this.giftImgPath, converted.giftImages);
+        }
+
+        // 3. Apply game_exe_path & TikTok settings from tiktok_config.json
+        const config = this.getConfig();
+        config.General = config.General || {};
+        config.General.ProductPaths = config.General.ProductPaths || {};
+        config.Tiktok = config.Tiktok || {};
+
+        if (converted.gameExePath) {
+          pesEngineService.setGamePath(converted.targetPesId, converted.gameExePath);
+          const gameDir = path.extname(converted.gameExePath)
+            ? path.dirname(converted.gameExePath)
+            : converted.gameExePath;
+          config.General.ProductPaths[converted.targetProductKey] = gameDir;
+          if (this.getProductCode() === converted.targetProductKey) {
+            config.General.GTA_PATH = gameDir;
+          }
+        }
+
+        if (applyTikTokConfig && converted.tiktokPatch) {
+          const tp = converted.tiktokPatch;
+          if (tp.provider === "indofinity") {
+            config.Tiktok.TiktokUseIndofinity = true;
+            config.Tiktok.Provider = "indofinity";
+          }
+          if (tp.api_token) {
+            config.Tiktok.IndofinityApiToken = tp.api_token;
+          }
+          // Note: Do NOT overwrite TiktokUsername or TiktokEnable during migration,
+          // because V2 enforces 1-to-1 bound TikTok accounts and enabling live here
+          // would trigger an unintended live-connect attempt before the user binds TikTok.
+        }
+
+        this.ensureConfigShape(config);
+        this.writeJSON(this.configPath, config);
+
+        // 4. Emit live SSE updates & push to Cloud Config if authenticated
+        this.emitUpdate("config", { source: "migrate-pes", config, product: converted.targetProductKey });
+        if (this.getProductCode() === converted.targetProductKey) {
+          this.emitUpdate("gifts", {
+            source: "migrate-pes",
+            gifts: this.getGiftList(false),
+            product: converted.targetProductKey,
+          });
+        }
+        if (this.authSession?.accessToken) {
+          this.pushCloudConfig(converted.targetProductKey).catch((err) => {
+            console.warn("[LocalConfig] Cloud push after PES migration warning:", err?.message || err);
+          });
+        }
+
+        const msg = `Migrasi ${converted.targetProductName} selesai: ${converted.stats.mappedGifts} gift aktif (${converted.stats.totalGifts} total) berhasil diimpor.`;
+        return res.json({
+          status: "success",
+          message: msg,
+          targetPesId: converted.targetPesId,
+          targetProductKey: converted.targetProductKey,
+          targetProductName: converted.targetProductName,
+          gameExePath: converted.gameExePath || null,
+          stats: converted.stats,
+        });
+      } catch (e) {
+        return res.status(400).json({ status: "error", message: e.message });
+      }
+    });
+
     router.get("/events", (req, res) => {
       this.setupEventStream(req, res);
     });
@@ -1466,7 +1581,8 @@ export class LocalConfigHandler {
 
     router.post("/pes/verify-login", async (req, res) => {
       const owner = req.body?.owner || "";
-      const result = await pesLicenseService.verifyLogin(owner);
+      const product = req.body?.product || req.body?.productId || "";
+      const result = await pesLicenseService.verifyLogin(owner, product);
       res.status(result.ok ? 200 : 400).json(result);
     });
 
@@ -5863,6 +5979,9 @@ export class LocalConfigHandler {
             entryInfoPoolSize: localCfg.General.EntryInfoPoolSize,
           });
         }
+        if (cloud.tiktok && global.TikTokProviderManager && cloud.tiktok.SigningServer) {
+          global.TikTokProviderManager.setSigningServer(cloud.tiktok.SigningServer, { saveConfig: false });
+        }
         if (cloud.tiktok && global.TiktokHandler?.reloadConfigFromGeneral) {
           global.TiktokHandler.reloadConfigFromGeneral();
         }
@@ -6326,10 +6445,11 @@ export class LocalConfigHandler {
 
     const targetPesId = normalizePesProductId(newProduct);
     if (targetPesId && PES_PRODUCTS[targetPesId]) {
-      // Enforce PES RSA-verified entitlement before switching to a PES product
+      // Enforce RSA/Cloud-verified entitlement before switching to a sidecar product
       if (!pesLicenseService.isProductVerified(targetPesId)) {
+        const isDownhill = targetPesId === "downhill";
         throw new Error(
-          `Produk ${PES_PRODUCTS[targetPesId].name} belum berlisensi (🔒). Silakan login & verifikasi lisensi PES terlebih dahulu.`
+          `Produk ${PES_PRODUCTS[targetPesId].name} belum berlisensi (🔒). Silakan login & verifikasi lisensi${isDownhill ? "" : " PES"} terlebih dahulu.`
         );
       }
     } else if (!force && this.isLicenseLocked() && newProduct !== this.licensedProduct) {
@@ -6345,7 +6465,7 @@ export class LocalConfigHandler {
     if (currentProduct === newProduct) {
       if (targetPesId && pesLicenseService.isProductVerified(targetPesId)) {
         pesEngineService.startProduct(targetPesId).catch((err) => {
-          console.warn(`[LocalConfig] Ensure PES sidecar (${targetPesId}) running warning:`, err?.message || err);
+          console.warn(`[LocalConfig] Ensure sidecar (${targetPesId}) running warning:`, err?.message || err);
         });
       }
       return { status: "success", product: newProduct, message: `Sudah berada di produk ${newProduct}` };
@@ -6437,7 +6557,7 @@ export class LocalConfigHandler {
       // Auto-start PES sidecar in background for the newly active licensed PES product
       if (pesLicenseService.isProductVerified(targetPesId)) {
         pesEngineService.startProduct(targetPesId).catch((err) => {
-          console.warn(`[LocalConfig] Auto-start PES sidecar (${targetPesId}) warning:`, err?.message || err);
+          console.warn(`[LocalConfig] Auto-start sidecar (${targetPesId}) warning:`, err?.message || err);
         });
       }
     } else {
@@ -6468,6 +6588,16 @@ export class LocalConfigHandler {
       this.pullCloudConfig(newProduct, { reconcileLocal: true }).catch((err) => {
         console.warn("[LocalConfig] Product switch cloud pull skipped:", err?.message || err);
       });
+      if (isGtaProductCode(newProduct)) {
+        const targetGtaPath = String(
+          config?.General?.ProductPaths?.[newProduct] || config?.General?.GTA_PATH || ""
+        ).trim();
+        if (targetGtaPath && targetGtaPath !== "empty") {
+          this.provisionGtaSerialHwid(targetGtaPath, newProduct).catch((err) => {
+            console.warn("[LocalConfig] Product switch GTA SerialKeyGenerator sync warning:", err?.message || err);
+          });
+        }
+      }
     }
 
     return {
@@ -7183,10 +7313,12 @@ export class LocalConfigHandler {
       }
     );
 
-    const legacyToken = res?.data?.data?.legacy_token || null;
+    const payload = res?.data?.data || {};
+    const legacyToken = payload.legacy_token || null;
     if (legacyToken && gtaPath && gtaPath !== "empty") {
       try {
-        const chaosDir = path.join(gtaPath, "ChaosMod");
+        const exeDir = resolveGtaAppDir(gtaPath) || gtaPath;
+        const chaosDir = path.join(exeDir, "ChaosMod");
         const tokenFilePath = path.join(chaosDir, "token.txt");
         if (!existsSync(tokenFilePath)) {
           if (!existsSync(chaosDir)) {
@@ -7200,7 +7332,14 @@ export class LocalConfigHandler {
       }
     }
 
-    return { synced: true, hwid: cleanHwid, legacyToken };
+    return {
+      synced: true,
+      hwid: payload.legacy_hwid || cleanHwid,
+      legacyHwid: payload.legacy_hwid || cleanHwid,
+      changed: Boolean(payload.changed),
+      hwidLocked: Boolean(payload.legacy_hwid_locked || payload.hwid_locked),
+      legacyToken,
+    };
   }
 
   async provisionGtaSerialHwid(gtaPath, productCode, { force = false, forceDownload = false } = {}) {

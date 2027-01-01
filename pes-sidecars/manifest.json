@@ -1,20 +1,20 @@
 {
-  "updatedAt": "2026-12-14T08:55:01.403Z",
+  "updatedAt": "2026-12-26T09:21:08.392Z",
   "files": {
     "pes6": {
       "file": "SA_CHAOS_PES6.exe",
-      "sha256": "eb7c529b8b944dfe29e9de212822d7bb261b83a108b770ed7e7c19e48fe45e6d",
-      "size": 10313617
+      "sha256": "7a30bd4012894ab8947e1e5776592fb30ab8e9d38278936ac2a068f2573e53b1",
+      "size": 10413569
     },
     "pes13": {
       "file": "SA_CHAOS_PES13.exe",
-      "sha256": "eab80e1f6274789db1e40147b08de81dd7cc1ef84b069aa7f35d65e70e18020d",
-      "size": 10339575
+      "sha256": "14c5ea4617d02875b69b4608d377939ee0a1cfdd11c8ff655fadac0b36ee11ff",
+      "size": 10441839
     },
     "pes21": {
       "file": "SA_CHAOS_PES21.exe",
-      "sha256": "8344755f97db2d18b3a6a6b2ef66a6222e2ede94c5a363e68a0b740b9565d430",
-      "size": 10143021
+      "sha256": "dd3c9dcd50b267ab446f12ca673f890fb73411c4e9fc7002d7180e1a882ba245",
+      "size": 10239957
     }
   }
 }

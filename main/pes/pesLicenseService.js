@@ -3,11 +3,38 @@ import { execFileSync } from "child_process";
 import path from "path";
 import { EventEmitter } from "events";
 import { APP_DATA_ROOT, readJson, writeJson } from "../server/shared.js";
-import { normalizePesProductId, PES_PRODUCT_IDS } from "./pesRegistry.js";
+import { normalizePesProductId, PES_PRODUCT_IDS, PES_PRODUCTS, isDownhillProduct } from "./sidecarRegistry.js";
 
-export const PES_VERIFY_ENDPOINT = "https://updater.sa-chaos.my.id/pes/verify.php";
-export const PES_USER_AGENT = "PES-CHAOS-MOD";
+export const DEFAULT_API_BASE_URL = "https://api.sa-chaos.id";
+export const PES_USER_AGENT = "SA-CHAOS-CLIENT";
+export const DOWNHILL_USER_AGENT = "SA-CHAOS-DOWNHILL";
 export const ONLINE_CLOCK_MAX_SKEW_SEC = 600;
+
+export function resolveApiBaseUrl(raw = "") {
+  return String(raw || process.env.SA_CHAOS_API_URL || DEFAULT_API_BASE_URL)
+    .trim()
+    .replace(/\/+$/, "");
+}
+
+export function resolveCanonicalProductKey(productId = "") {
+  const norm = normalizePesProductId(productId);
+  if (!norm) return String(productId || "").trim().toUpperCase();
+  return PES_PRODUCTS[norm]?.saChaosKey || `SA-CHAOS-${norm.toUpperCase()}`;
+}
+
+export function resolveLicenseEndpointForProduct(productId = "", apiBaseUrl = "") {
+  const base = resolveApiBaseUrl(apiBaseUrl || global.saChaosAuthSession?.apiBaseUrl || "");
+  const norm = normalizePesProductId(productId);
+  if (!norm) {
+    return `${base}/api/sidecar/license`;
+  }
+  const key = resolveCanonicalProductKey(norm);
+  return `${base}/api/products/${encodeURIComponent(key)}/license`;
+}
+
+export function resolveUserAgentForProduct(productId = "") {
+  return isDownhillProduct(productId) ? DOWNHILL_USER_AGENT : PES_USER_AGENT;
+}
 
 const PUBLIC_KEY_N_HEX =
   "d5e03e0ca202af0e2e5287ec6a5457ff0647e0fa19fbfb1e3f2dc21d7ae25cda" +
@@ -248,7 +275,9 @@ async function fetchOnlineTimeSec() {
   return { ok: false, nowSec: 0, source: null };
 }
 
-function formatLicenseErrorMessage(code, serverMessage, httpStatus) {
+function formatLicenseErrorMessage(code, serverMessage, httpStatus, productId = "") {
+  const isDownhill = isDownhillProduct(productId);
+  const productLabel = isDownhill ? "Downhill Revived" : "PES Chaos";
   if (serverMessage && String(serverMessage).trim()) {
     return httpStatus && httpStatus >= 400
       ? `[HTTP ${httpStatus}] ${serverMessage}`
@@ -256,7 +285,7 @@ function formatLicenseErrorMessage(code, serverMessage, httpStatus) {
   }
   switch (code) {
     case "NOT_REGISTERED":
-      return "Akun TikTok belum terdaftar pada lisensi PES Chaos. Silakan hubungi Athallah Dzaki.";
+      return `Akun TikTok belum terdaftar pada lisensi ${productLabel}. Silakan hubungi Athallah Dzaki.`;
     case "REVOKED":
       return "Lisensi Anda telah dicabut/dinonaktifkan. Silakan hubungi Athallah Dzaki.";
     case "EXPIRED":
@@ -264,7 +293,9 @@ function formatLicenseErrorMessage(code, serverMessage, httpStatus) {
     case "HWID_MISMATCH":
       return "HWID perangkat tidak cocok dengan perangkat yang terdaftar pada lisensi ini.";
     case "PRODUCT_NOT_ALLOWED":
-      return "Lisensi Anda tidak mencakup produk PES yang dipilih.";
+      return isDownhill
+        ? "Lisensi Anda tidak mencakup produk Downhill Revived."
+        : "Lisensi Anda tidak mencakup produk yang dipilih.";
     case "SERVER_CONFIG_ERROR":
       return "Server lisensi sedang mengalami kesalahan konfigurasi. Coba lagi nanti.";
     default:
@@ -292,6 +323,8 @@ class PesLicenseService extends EventEmitter {
       lastCheckedProduct: "",
     };
     this._signedTickets = new Map();
+    this._cloudEntitlements = new Map();
+    this._cloudOwner = "";
   }
 
   _loadMeta() {
@@ -323,13 +356,69 @@ class PesLicenseService extends EventEmitter {
     return info;
   }
 
+  syncCloudEntitlements({ owner = "", products = [] } = {}) {
+    this._cloudEntitlements.clear();
+    this._cloudOwner = String(owner || "").trim();
+    const nowMs = Date.now();
+    for (const item of Array.isArray(products) ? products : []) {
+      const pesId = normalizePesProductId(item?.product_key || item?.pesProductId || item?.id || "");
+      if (!pesId) continue;
+      const statusOk = item?.license_status ? String(item.license_status).toLowerCase() === "active" : true;
+      const hasAccess = item?.has_access !== undefined ? Boolean(item.has_access) : statusOk;
+      if (!hasAccess || !statusOk) continue;
+
+      let expiresAtSec = 0;
+      if (item?.expires_at) {
+        const ms = new Date(item.expires_at).getTime();
+        if (Number.isFinite(ms)) {
+          if (ms <= nowMs) continue;
+          expiresAtSec = Math.floor(ms / 1000);
+        }
+      }
+      this._cloudEntitlements.set(pesId, {
+        expiresAtSec,
+        edition: item?.edition || "Standard",
+        owner: this._cloudOwner,
+      });
+    }
+    this.emit("changed", this.getState());
+    return this.getState();
+  }
+
+  clearCloudEntitlements() {
+    this._cloudEntitlements.clear();
+    this._cloudOwner = "";
+    this.emit("changed", this.getState());
+    return this.getState();
+  }
+
+  isCloudProductVerified(productId) {
+    const norm = normalizePesProductId(productId);
+    if (!norm) return false;
+    const entry = this._cloudEntitlements.get(norm);
+    if (!entry) return false;
+    if (entry.expiresAtSec > 0 && Math.floor(Date.now() / 1000) > entry.expiresAtSec) {
+      return false;
+    }
+    return true;
+  }
+
   getState() {
     const hwidInfo = this.getHwidInfo(false);
+    const mergedProducts = Array.from(
+      new Set([
+        ...this.state.verifiedProducts,
+        ...PES_PRODUCT_IDS.filter((pid) => this.isCloudProductVerified(pid)),
+      ])
+    );
+    const hasAnyVerified = Boolean(this.state.verified || mergedProducts.length > 0);
     return {
       ...this.state,
+      verified: hasAnyVerified,
+      owner: this.state.owner || this._cloudOwner || "",
       hwid: hwidInfo.hwid,
       hwidSource: hwidInfo.source,
-      verifiedProducts: [...this.state.verifiedProducts],
+      verifiedProducts: mergedProducts,
       entitlements: PES_PRODUCT_IDS.reduce((acc, pid) => {
         acc[pid] = this.isProductVerified(pid);
         return acc;
@@ -340,6 +429,9 @@ class PesLicenseService extends EventEmitter {
   isProductVerified(productId) {
     const norm = normalizePesProductId(productId);
     if (!norm) return false;
+    if (this.isCloudProductVerified(norm)) {
+      return true;
+    }
     if (!this.state.verified) return false;
     if (this.state.expiresAt > 0 && Math.floor(Date.now() / 1000) > this.state.expiresAt) {
       return false;
@@ -359,7 +451,7 @@ class PesLicenseService extends EventEmitter {
       serverTs: 0,
       verifiedAt: 0,
       lastCode: "LOGGED_OUT",
-      lastMessage: "Sesi lisensi PES dihapus.",
+      lastMessage: "Sesi lisensi dihapus.",
       lastCheckedProduct: "",
     };
     this._signedTickets.clear();
@@ -374,75 +466,116 @@ class PesLicenseService extends EventEmitter {
       return this._signedTickets.get(norm);
     }
     if (this._signedTickets.has("")) {
-      return this._signedTickets.get("");
+      const generic = this._signedTickets.get("");
+      if (!norm) return generic;
+      if (Array.isArray(generic?.products) && generic.products.includes(norm)) {
+        return generic;
+      }
     }
     return null;
   }
 
   /**
-   * Calls verify.php with product="" (login) or product="pes6"|"pes13"|"pes21" (per-product check).
-   * Enforces HTTP error body reading, nonce match, product match, RSA-2048 sig_v2, and online clock check.
+   * Unified license verification via SA-CHAOS API V2 (`POST /api/products/:productKey/license`
+   * or `POST /api/sidecar/license` when product is empty). Legacy PHP verify.php is no longer used.
    */
-  async verifyLicense({ owner, product = "" } = {}) {
-    const normOwner = normalizeOwnerUsername(owner || this.state.owner);
-    const requestedProduct = product ? normalizePesProductId(product) : "";
-
-    if (!normOwner) {
+  async verifyLicense({
+    product = "",
+    accessToken = "",
+    apiBaseUrl = "",
+    fetchImpl = globalThis.fetch,
+    verifySigImpl = verifySigV2,
+    clockImpl = fetchOnlineTimeSec,
+  } = {}) {
+    if (product && !normalizePesProductId(product)) {
       return {
         ok: false,
-        code: "INVALID_PARAMS",
-        message: "Masukkan username TikTok terlebih dahulu (tanpa @).",
+        code: "INVALID_PRODUCT",
+        message: `Produk tidak dikenal: ${product}`,
+        state: this.getState(),
+      };
+    }
+    return this.verifyProductViaApi({
+      productId: product ? normalizePesProductId(product) : "",
+      accessToken,
+      apiBaseUrl,
+      fetchImpl,
+      verifySigImpl,
+      clockImpl,
+    });
+  }
+
+  /**
+   * Issues and verifies an RSA-2048 sig_v2 sidecar license ticket directly from
+   * SA-CHAOS API V2 (`POST /api/products/:productKey/license` or `POST /api/sidecar/license`),
+   * replacing legacy PHP verify.php for all sidecar games (PES 6/13/21 & Downhill).
+   */
+  async verifyProductViaApi({
+    productId = "",
+    accessToken = "",
+    apiBaseUrl = "",
+    fetchImpl = globalThis.fetch,
+    verifySigImpl = verifySigV2,
+    clockImpl = fetchOnlineTimeSec,
+  } = {}) {
+    const requestedRaw = String(productId || "").trim();
+    const normProd = requestedRaw ? normalizePesProductId(requestedRaw) : "";
+    if (requestedRaw && !normProd) {
+      return {
+        ok: false,
+        code: "INVALID_PRODUCT",
+        message: `Produk tidak dikenal: ${productId}`,
         state: this.getState(),
       };
     }
 
-    if (product && !requestedProduct) {
+    const token = String(accessToken || global.saChaosAuthSession?.accessToken || "").trim();
+    if (!token) {
       return {
         ok: false,
-        code: "INVALID_PRODUCT",
-        message: `Produk PES tidak dikenal: ${product}`,
+        code: "UNAUTHORIZED",
+        httpStatus: 401,
+        message: "Anda belum login ke akun SA-CHAOS. Silakan login terlebih dahulu.",
         state: this.getState(),
       };
     }
 
     const hwidInfo = this.getHwidInfo(false);
     const nonce = crypto.randomBytes(16).toString("hex");
+    const url = resolveLicenseEndpointForProduct(normProd, apiBaseUrl);
 
     let httpStatus = 0;
-    let rawText = "";
-    let data = null;
-
+    let body = null;
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
-      const response = await fetch(PES_VERIFY_ENDPOINT, {
+      const response = await fetchImpl(url, {
         method: "POST",
         headers: {
+          Accept: "application/json",
           "Content-Type": "application/json",
-          "User-Agent": PES_USER_AGENT,
+          Authorization: `Bearer ${token}`,
+          "User-Agent": resolveUserAgentForProduct(normProd),
         },
         body: JSON.stringify({
-          owner: normOwner,
           hwid: hwidInfo.hwid,
           nonce,
-          product: requestedProduct,
+          ...(normProd ? { product: normProd } : {}),
         }),
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
-
       httpStatus = response.status;
-      rawText = await response.text();
       try {
-        data = JSON.parse(rawText);
+        body = await response.json();
       } catch {
-        data = null;
+        body = null;
       }
     } catch (err) {
       const msg =
         err?.name === "AbortError"
-          ? "Timeout saat menghubungi server lisensi PES."
-          : `Gagal menghubungi server lisensi PES: ${err?.message || "Network error"}`;
+          ? "Timeout saat menghubungi server lisensi SA-CHAOS."
+          : `Gagal menghubungi server lisensi SA-CHAOS: ${err?.message || "Network error"}`;
       return {
         ok: false,
         code: "NETWORK_ERROR",
@@ -452,14 +585,14 @@ class PesLicenseService extends EventEmitter {
       };
     }
 
-    // Rule 1: On HTTP 4xx/5xx, read JSON body & show data.message + HTTP code (never fake connection error)
-    if (httpStatus >= 400) {
-      const code = String(data?.code || `HTTP_${httpStatus}`);
-      const message = formatLicenseErrorMessage(code, data?.message, httpStatus);
+    if (httpStatus >= 400 || !body?.success || !body?.data) {
+      const code = String(body?.error?.code || (httpStatus === 401 ? "UNAUTHORIZED" : `HTTP_${httpStatus}`));
+      const serverMsg = body?.error?.message || body?.message || "";
+      const message = formatLicenseErrorMessage(code, serverMsg, httpStatus, normProd);
       this.state.lastCode = code;
       this.state.lastMessage = message;
-      this.state.lastCheckedProduct = requestedProduct;
-      if (!requestedProduct) {
+      this.state.lastCheckedProduct = normProd;
+      if (!normProd) {
         this.state.verified = false;
         this.state.verifiedProducts = [];
       }
@@ -469,22 +602,11 @@ class PesLicenseService extends EventEmitter {
         code,
         httpStatus,
         message,
-        data,
         state: this.getState(),
       };
     }
 
-    if (!data || typeof data !== "object") {
-      return {
-        ok: false,
-        code: "INVALID_RESPONSE",
-        httpStatus,
-        message: `Respon server lisensi tidak valid (HTTP ${httpStatus}).`,
-        state: this.getState(),
-      };
-    }
-
-    // Rule 2: Verify nonce and requested product match
+    const data = body.data;
     if (String(data.nonce ?? "") !== nonce) {
       return {
         ok: false,
@@ -496,21 +618,17 @@ class PesLicenseService extends EventEmitter {
     }
 
     const respProd = String(data.product ?? "").trim().toLowerCase();
-    if (respProd !== requestedProduct) {
+    if (respProd !== normProd) {
       return {
         ok: false,
         code: "PRODUCT_MISMATCH",
         httpStatus,
-        message: `Validasi keamanan gagal: produk respon (${respProd}) tidak cocok dengan permintaan (${requestedProduct}).`,
+        message: `Validasi keamanan gagal: produk respon (${respProd}) tidak cocok dengan permintaan (${normProd}).`,
         state: this.getState(),
       };
     }
 
-    // Rule 3: Mandatory RSA-2048 SHA-256 sig_v2 verification
-    const sigOk = verifySigV2(data);
-    if (!sigOk) {
-      this.state.verified = false;
-      this.state.verifiedProducts = [];
+    if (!verifySigImpl(data)) {
       this.state.lastCode = "SIGNATURE_INVALID";
       this.state.lastMessage = "Signature RSA-2048 (sig_v2) tidak valid! Respon lisensi ditolak.";
       this.emit("changed", this.getState());
@@ -523,9 +641,8 @@ class PesLicenseService extends EventEmitter {
       };
     }
 
-    // Rule 4: Online clock check (|server_ts - nowOnlineSec| <= 600)
     const serverTs = Number(data.server_ts || 0);
-    const clockCheck = await fetchOnlineTimeSec();
+    const clockCheck = await clockImpl();
     if (!clockCheck.ok) {
       return {
         ok: false,
@@ -547,58 +664,41 @@ class PesLicenseService extends EventEmitter {
       };
     }
 
-    // Rule 5: Check data.ok === true and handle specific error codes
-    const normProducts = normalizeProductsArray(data.products).filter((p) =>
-      PES_PRODUCT_IDS.includes(p)
-    );
-    const code = String(data.code || (data.ok ? "VALID" : "DENIED"));
-    const message = formatLicenseErrorMessage(code, data.message, httpStatus);
-
-    if (data.ok !== true) {
-      this.state.lastCode = code;
-      this.state.lastMessage = message;
-      this.state.lastCheckedProduct = requestedProduct;
-      if (code === "PRODUCT_NOT_ALLOWED") {
-        // Still update verifiedProducts from signed server list if login was valid
-        if (normProducts.length > 0 && this.state.owner === normOwner) {
-          this.state.verifiedProducts = normProducts;
-        }
-      } else {
-        this.state.verified = false;
-        this.state.verifiedProducts = [];
-      }
-      this.emit("changed", this.getState());
+    const signedProducts = normalizeProductsArray(data.products);
+    if (normProd && !signedProducts.includes(normProd)) {
       return {
         ok: false,
-        code,
+        code: "PRODUCT_NOT_ALLOWED",
         httpStatus,
-        message,
-        products: normProducts,
+        message: formatLicenseErrorMessage("PRODUCT_NOT_ALLOWED", "", httpStatus, normProd),
         state: this.getState(),
       };
     }
 
-    // Valid! Update verified state
+    const verifiedOwner = normalizeOwnerUsername(data.owner || this._cloudOwner || this.state.owner);
+    const normProducts = signedProducts.filter(
+      (p) => PES_PRODUCT_IDS.includes(p) || Boolean(normalizePesProductId(p))
+    );
     this.state = {
       verified: true,
-      owner: normalizeOwnerUsername(data.owner || normOwner),
+      owner: verifiedOwner,
       hwid: hwidInfo.hwid,
       hwidSource: hwidInfo.source,
-      verifiedProducts: normProducts,
+      verifiedProducts: Array.from(new Set([...normProducts])).sort(),
       expiresAt: Number(data.expires_at || 0),
       serverTs,
       verifiedAt: Math.floor(Date.now() / 1000),
-      lastCode: code,
-      lastMessage: message,
-      lastCheckedProduct: requestedProduct,
+      lastCode: "VALID",
+      lastMessage: data.message || "Lisensi aktif.",
+      lastCheckedProduct: normProd,
     };
-    this._signedTickets.set(requestedProduct, {
+    this._signedTickets.set(normProd, {
       ok: true,
       owner: String(data.owner ?? ""),
       expires_at: Number(data.expires_at ?? 0),
       server_ts: serverTs,
       nonce: String(data.nonce ?? ""),
-      products: normProducts,
+      products: signedProducts,
       product: respProd,
       sig_v2: String(data.sig_v2 ?? ""),
       hwid: hwidInfo.hwid,
@@ -608,12 +708,13 @@ class PesLicenseService extends EventEmitter {
 
     return {
       ok: true,
-      code,
+      code: "VALID",
+      source: "api_v2",
       httpStatus,
-      message,
+      message: this.state.lastMessage,
       owner: this.state.owner,
-      product: requestedProduct,
-      products: normProducts,
+      product: normProd,
+      products: this.state.verifiedProducts,
       expiresAt: this.state.expiresAt,
       serverTs,
       clockSource: clockCheck.source,
@@ -622,28 +723,37 @@ class PesLicenseService extends EventEmitter {
   }
 
   /**
-   * Initial login verification (product = "") to fetch all owned PES products.
+   * Initial login verification via API V2 (`POST /api/sidecar/license` or per-product `/license`).
    */
-  async verifyLogin(owner) {
-    return this.verifyLicense({ owner, product: "" });
+  async verifyLogin(_owner = "", product = "", options = {}) {
+    return this.verifyProductViaApi({
+      productId: product ? normalizePesProductId(product) : "",
+      ...options,
+    });
   }
 
   /**
-   * Per-product verification before spawning a sidecar (product = "pes6" | "pes13" | "pes21").
+   * Per-product verification before spawning a sidecar ("pes6" | "pes13" | "pes21" | "downhill").
+   * Uses unified SA-CHAOS API V2 (`POST /api/products/:key/license`) exclusively (no legacy PHP verify.php).
    */
-  async verifyProduct(productId, owner = "") {
+  async verifyProduct(productId, _owner = "", options = {}) {
     const normProd = normalizePesProductId(productId);
     if (!normProd) {
       return {
         ok: false,
         code: "INVALID_PRODUCT",
-        message: `Produk PES tidak dikenal: ${productId}`,
+        message: `Produk tidak dikenal: ${productId}`,
         state: this.getState(),
       };
     }
-    return this.verifyLicense({
-      owner: owner || this.state.owner,
-      product: normProd,
+
+    return this.verifyProductViaApi({
+      productId: normProd,
+      accessToken: options.accessToken ?? global.saChaosAuthSession?.accessToken ?? "",
+      apiBaseUrl: options.apiBaseUrl ?? global.saChaosAuthSession?.apiBaseUrl ?? "",
+      fetchImpl: options.fetchImpl || globalThis.fetch,
+      verifySigImpl: options.verifySigImpl || verifySigV2,
+      clockImpl: options.clockImpl || fetchOnlineTimeSec,
     });
   }
 }

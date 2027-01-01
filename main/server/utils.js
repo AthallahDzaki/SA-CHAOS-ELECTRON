@@ -138,7 +138,7 @@ export async function runBat(scriptContent) {
 export async function SelectGTASA() {
     try {
         let messageCMD = `
-            echo MsgBox "Pilih Executable Game Anda (SanAndreas.exe / ViceCity.exe / gta_sa.exe / pes6.exe / pes2013.exe / PES2021.exe)." \
+            echo MsgBox "Pilih Executable Game Anda (SanAndreas.exe / ViceCity.exe / gta_sa.exe / pes6.exe / pes2013.exe / PES2021.exe / dhd.exe)." \
             ^& vbNewLine ^& vbNewLine ^& "File Picker Membutuhkan Beberapa Detik untuk Memuat..." \
             ^& vbNewLine ^& vbNewLine ^& "Klik OK dan Tunggu Sebentar", 64, "Game Executable Notice" > "%temp%\\msgbox.vbs"
             cscript //nologo "%temp%\\msgbox.vbs"
@@ -149,7 +149,7 @@ export async function SelectGTASA() {
         let fileSelectCMD = `
             Add-Type -AssemblyName System.Windows.Forms
             $openFileDialog = New-Object System.Windows.Forms.OpenFileDialog
-            $openFileDialog.Filter = "Game Executable|SanAndreas.exe;ViceCity.exe;gta_sa.exe;gta-vc.exe;gta_vc.exe;pes6.exe;pes2013.exe;PES2021.exe|All Executables (*.exe)|*.exe|All files (*.*)|*.*"
+            $openFileDialog.Filter = "Game Executable|SanAndreas.exe;ViceCity.exe;gta_sa.exe;gta-vc.exe;gta_vc.exe;pes6.exe;pes2013.exe;PES2021.exe;dhd.exe|All Executables (*.exe)|*.exe|All files (*.*)|*.*"
             $openFileDialog.Title = "Select Game Executable"
             $openFileDialog.InitialDirectory = "${process.cwd()}"
             $openFileDialog.ShowDialog() | Out-Null

@@ -8,7 +8,12 @@ import { spawn } from "child_process";
  */
 export function normalizeUsername(username) {
   if (!username) return "";
-  return String(username).trim().toLowerCase().replace(/^@+/, "");
+  return String(username)
+    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u00A0]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, "")
+    .trim();
 }
 
 /**

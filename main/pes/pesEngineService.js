@@ -10,13 +10,30 @@ import {
   PES_PRODUCTS,
   normalizePesProductId,
   isActionAllowedForProduct,
-} from "./pesRegistry.js";
-import { pesLicenseService } from "./pesLicenseService.js";
+  isDownhillProduct,
+} from "./sidecarRegistry.js";
+import {
+  pesLicenseService,
+  resolveUserAgentForProduct,
+  resolveApiBaseUrl,
+  resolveCanonicalProductKey,
+} from "./pesLicenseService.js";
 import { fetchSidecarRuntime, FATAL_LICENSE_CODES } from "./pesPayloadService.js";
+import { reportTamperEvent } from "../security/tamperReporter.js";
 
-export const PES_DOWNLOAD_ENDPOINT =
-  process.env.PES_DOWNLOAD_ENDPOINT || "https://updater.sa-chaos.my.id/pes/download.php";
 const PES_SIDECAR_CACHE_DIR = path.join(APP_DATA_ROOT, "pes");
+const DOWNHILL_SIDECAR_CACHE_DIR = path.join(APP_DATA_ROOT, "downhill");
+
+export function getDownloadEndpointForProduct(productId = "", apiBaseUrl = "") {
+  const base = resolveApiBaseUrl(apiBaseUrl || global.saChaosAuthSession?.apiBaseUrl || "");
+  const norm = normalizePesProductId(productId);
+  const key = norm ? resolveCanonicalProductKey(norm) : "SA-CHAOS-PES6";
+  return `${base}/api/products/${encodeURIComponent(key)}/sidecar-download`;
+}
+
+export function getSidecarCacheDirForProduct(productId = "") {
+  return isDownhillProduct(productId) ? DOWNHILL_SIDECAR_CACHE_DIR : PES_SIDECAR_CACHE_DIR;
+}
 
 let isElectronPackaged = false;
 try {
@@ -30,7 +47,7 @@ export const PES_WS_URL = "ws://127.0.0.1:8765";
 const WS_RECONNECT_DELAY_MS = 1750;
 const STATUS_POLL_INTERVAL_MS = 1000;
 const SWITCH_COOLDOWN_MS = 500;
-const LICENSE_RECHECK_INTERVAL_MS = 15 * 60 * 1000; // Re-verify with verify.php every 15 min
+const LICENSE_RECHECK_INTERVAL_MS = 15 * 60 * 1000; // Re-verify with SA-CHAOS API V2 every 15 min
 const UNAUTHORIZED_RECHECK_COOLDOWN_MS = 60 * 1000; // Min gap between ticket refreshes forced by the sidecar
 const MAX_LOG_ENTRIES = 120;
 
@@ -147,55 +164,64 @@ class PesEngineService extends EventEmitter {
     });
   }
 
-  async _requestPresignedDownload(productId) {
-    const licState = pesLicenseService.getState();
-    if (!licState.verified || !licState.owner) {
+  async _requestPresignedDownload(productId, options = {}) {
+    const normProd = normalizePesProductId(productId);
+    if (!normProd) {
       return {
         ok: false,
-        code: "NOT_VERIFIED",
-        message: "Silakan login & verifikasi lisensi PES terlebih dahulu sebelum mengunduh sidecar.",
+        code: "INVALID_PRODUCT",
+        message: `Produk sidecar tidak valid: ${productId}`,
       };
     }
 
+    const licState = pesLicenseService.getState();
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const accessToken = String(options.accessToken ?? global.saChaosAuthSession?.accessToken ?? "").trim();
+    if (!accessToken) {
+      return {
+        ok: false,
+        code: "UNAUTHORIZED",
+        message: "Silakan login ke akun SA-CHAOS terlebih dahulu sebelum mengunduh sidecar.",
+      };
+    }
+
+    const url = getDownloadEndpointForProduct(normProd, options.apiBaseUrl);
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 12000);
-      const res = await fetch(PES_DOWNLOAD_ENDPOINT, {
+      const res = await fetchImpl(url, {
         method: "POST",
         headers: {
+          Accept: "application/json",
           "Content-Type": "application/json",
-          "User-Agent": "PES-CHAOS-MOD",
+          Authorization: `Bearer ${accessToken}`,
+          "User-Agent": resolveUserAgentForProduct(normProd),
         },
-        body: JSON.stringify({
-          owner: licState.owner,
-          hwid: licState.hwid,
-          product: productId,
-        }),
+        body: JSON.stringify({ hwid: licState.hwid }),
         signal: controller.signal,
       });
       clearTimeout(timer);
 
-      const text = await res.text();
-      let data = null;
+      let body = null;
       try {
-        data = JSON.parse(text);
+        body = await res.json();
       } catch {}
 
-      if (!res.ok || !data?.ok || !data?.download_url) {
-        return {
-          ok: false,
-          code: data?.code || `HTTP_${res.status}`,
-          message:
-            data?.message ||
-            `Gagal mendapatkan Pre-Signed URL dari server lisensi (HTTP ${res.status}). Pastikan download.php sudah ter-upload.`,
-        };
+      if (res.ok && body?.success && body?.data?.download_url) {
+        return { ok: true, ...body.data };
       }
-      return data;
+
+      const code = String(body?.error?.code || (res.status === 401 ? "UNAUTHORIZED" : `HTTP_${res.status}`));
+      const message =
+        body?.error?.message ||
+        body?.message ||
+        `Gagal mendapatkan Pre-Signed URL dari server SA-CHAOS (HTTP ${res.status}).`;
+      return { ok: false, code, message };
     } catch (err) {
       return {
         ok: false,
         code: "PRESIGN_ERROR",
-        message: `Gagal menghubungi download.php: ${err?.message || err}`,
+        message: `Gagal menghubungi server unduhan SA-CHAOS: ${err?.message || err}`,
       };
     }
   }
@@ -220,17 +246,18 @@ class PesEngineService extends EventEmitter {
 
   /**
    * Downloads (or updates) the sidecar EXE for `productId` using a 60-second Pre-Signed URL
-   * from `updater.sa-chaos.my.id/pes/download.php` (S3 bucket remains strictly PRIVATE).
+   * from SA-CHAOS API V2 (`POST /api/products/:productKey/sidecar-download`; S3 bucket remains strictly PRIVATE).
    */
   async ensureSidecarBinary(productIdRaw, { forceDownload = false } = {}) {
     const productId = normalizePesProductId(productIdRaw);
     const meta = PES_PRODUCTS[productId];
     if (!meta) {
-      return { ok: false, code: "INVALID_PRODUCT", message: `Produk PES tidak valid: ${productIdRaw}` };
+      return { ok: false, code: "INVALID_PRODUCT", message: `Produk sidecar tidak valid: ${productIdRaw}` };
     }
 
-    fs.mkdirSync(PES_SIDECAR_CACHE_DIR, { recursive: true });
-    const targetPath = path.join(PES_SIDECAR_CACHE_DIR, meta.sidecarExe);
+    const cacheDir = getSidecarCacheDirForProduct(productId);
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const targetPath = path.join(cacheDir, meta.sidecarExe);
 
     const presign = await this._requestPresignedDownload(productId);
     if (!presign.ok) {
@@ -410,7 +437,9 @@ class PesEngineService extends EventEmitter {
     // the PES engine state/endpoint. Prefixed + tagged for easy filtering.
     try {
       const prod = this.activeProduct || "";
-      const tag = prod ? `[PES ${String(prod).toUpperCase()}]` : "[PES Sidecar]";
+      const tag = prod
+        ? (prod === "downhill" ? "[DOWNHILL]" : `[PES ${String(prod).toUpperCase()}]`)
+        : "[Sidecar]";
       const line = `${tag} ${entry.message}`;
       switch (level) {
         case "error":
@@ -436,12 +465,25 @@ class PesEngineService extends EventEmitter {
     this.emit("state", this.getState());
   }
 
-  getSidecarSearchDirs() {
+  getSidecarSearchDirs(productId = "") {
+    const normProd = normalizePesProductId(productId || this.activeProduct || "");
+    const isDownhill = normProd === "downhill";
     const dirs = [];
     if (this.config.sidecarDir) {
       dirs.push(this.config.sidecarDir);
     }
-    // Always prioritize S3-synced local cache (%APPDATA%\SA-CHAOS\data\pes) so Sync S3 updates take effect immediately
+    if (isDownhill) {
+      // Prioritize Downhill-specific S3 cache & downhill-sidecars/ folder
+      dirs.push(DOWNHILL_SIDECAR_CACHE_DIR);
+      if (process.resourcesPath) {
+        dirs.push(path.join(process.resourcesPath, "downhill"));
+        dirs.push(path.join(process.resourcesPath, "sidecars", "downhill"));
+      }
+      dirs.push(path.join(process.cwd(), "downhill-sidecars"));
+      dirs.push(path.join(process.cwd(), "downhill"));
+      dirs.push(path.join(process.cwd(), "data", "downhill"));
+    }
+    // Always prioritize S3-synced local cache (%APPDATA%\SA-CHAOS\data\pes) for PES sidecars
     dirs.push(PES_SIDECAR_CACHE_DIR);
     if (process.resourcesPath) {
       dirs.push(path.join(process.resourcesPath, "pes"));
@@ -451,7 +493,7 @@ class PesEngineService extends EventEmitter {
     dirs.push(path.join(process.cwd(), "pes"));
     dirs.push(path.join(process.cwd(), "data", "pes"));
     // Dev source folder (pure Python WebSocket engines without hardcoded owner)
-    if (!isElectronPackaged) {
+    if (!isElectronPackaged && !isDownhill) {
       dirs.push("D:\\PES 21 CHAOS");
     }
     return [...new Set(dirs.filter(Boolean))];
@@ -461,9 +503,10 @@ class PesEngineService extends EventEmitter {
     const meta = PES_PRODUCTS[productId];
     if (!meta) return null;
 
-    const searchDirs = this.getSidecarSearchDirs();
+    const searchDirs = this.getSidecarSearchDirs(productId);
 
     const findExe = () => {
+      if (!meta.sidecarExe) return null;
       for (const dir of searchDirs) {
         const exePath = path.join(dir, meta.sidecarExe);
         if (fs.existsSync(exePath)) {
@@ -480,6 +523,7 @@ class PesEngineService extends EventEmitter {
     };
 
     const findPy = () => {
+      if (!meta.sidecarPy) return null;
       for (const dir of searchDirs) {
         const pyPath = path.join(dir, meta.sidecarPy);
         if (fs.existsSync(pyPath)) {
@@ -536,7 +580,7 @@ class PesEngineService extends EventEmitter {
       activeTimers: this.activeTimers,
       reloadStatus: this.reloadStatus,
       downloadProgress: this.downloadProgress,
-      downloadEndpoint: PES_DOWNLOAD_ENDPOINT,
+      downloadEndpoint: getDownloadEndpointForProduct(this.activeProduct || ""),
       logs: this.logs.slice(-50),
     };
   }
@@ -554,7 +598,8 @@ class PesEngineService extends EventEmitter {
     this.sidecarStartedAt = 0;
 
     if (proc && !proc.killed) {
-      this._pushLog("info", `Stopping active PES sidecar (PID ${pid})...`);
+      const label = this.activeProduct ? this.activeProduct.toUpperCase() : "game";
+      this._pushLog("info", `Stopping active ${label} sidecar (PID ${pid})...`);
       await new Promise((resolve) => {
         let settled = false;
         const finish = () => {
@@ -636,7 +681,11 @@ class PesEngineService extends EventEmitter {
 
   async _killOrphanedSidecars() {
     if (process.platform !== "win32") return;
-    const exes = Object.values(PES_PRODUCTS).map((p) => p.sidecarExe);
+    const exes = [
+      ...new Set(
+        [...Object.values(PES_PRODUCTS).map((p) => p.sidecarExe), "SA_CHAOS_DOWNHILL.exe"].filter(Boolean)
+      ),
+    ];
     await Promise.all(
       exes.map(
         (exe) =>
@@ -648,8 +697,8 @@ class PesEngineService extends EventEmitter {
   }
 
   /**
-   * Starts or switches to a PES product sidecar (`pes6` | `pes13` | `pes21`).
-   * Strictly enforces license verification against `verify.php` with `product: productId`
+   * Starts or switches to a sidecar product (`pes6` | `pes13` | `pes21` | `downhill`).
+   * Strictly enforces license verification against SA-CHAOS API V2 (`/api/products/:productKey/license`)
    * and Main Process `verifiedProducts` BEFORE spawning any sidecar.
    */
   async startProduct(productIdRaw, { skipSpawnIfMissing = false, forceRestart = false } = {}) {
@@ -658,7 +707,7 @@ class PesEngineService extends EventEmitter {
       return {
         ok: false,
         code: "INVALID_PRODUCT",
-        message: `Produk PES tidak valid: ${productIdRaw}`,
+        message: `Produk sidecar tidak valid: ${productIdRaw}`,
       };
     }
 
@@ -689,7 +738,7 @@ class PesEngineService extends EventEmitter {
     }
 
     const run = async () => {
-      // 1. Main Process License Enforcement (verify.php with specific product)
+      // 1. Main Process License Enforcement (SA-CHAOS API V2 RSA-2048 sig_v2 ticket)
       const verifyRes = await pesLicenseService.verifyProduct(productId);
       if (!verifyRes.ok || !pesLicenseService.isProductVerified(productId)) {
         const msg =
@@ -761,7 +810,8 @@ class PesEngineService extends EventEmitter {
           };
         }
         const meta = PES_PRODUCTS[productId];
-        const msg = `File sidecar ${meta.sidecarExe} atau ${meta.sidecarPy} tidak ditemukan. Atur folder sidecar di panel PES Chaos.`;
+        const expectedFiles = meta.sidecarPy ? `${meta.sidecarExe} atau ${meta.sidecarPy}` : meta.sidecarExe;
+        const msg = `File sidecar ${expectedFiles} tidak ditemukan. Atur folder sidecar di panel ${meta.name}.`;
         this._pushLog("error", msg);
         this.activeProduct = null;
         this._emitState();
@@ -769,7 +819,7 @@ class PesEngineService extends EventEmitter {
           ok: false,
           code: "SIDECAR_NOT_FOUND",
           message: msg,
-          searchedDirs: this.getSidecarSearchDirs(),
+          searchedDirs: this.getSidecarSearchDirs(productId),
         };
       }
 
@@ -801,6 +851,21 @@ class PesEngineService extends EventEmitter {
         attest: guardProbe?.attest || null,
       });
       if (!runtime.ok) {
+        if (
+          runtime.code === "ATTESTATION_INVALID" ||
+          runtime.code === "ATTESTATION_REQUIRED" ||
+          runtime.code === "ATTESTATION_EXPIRED"
+        ) {
+          reportTamperEvent({
+            product: runtimeMeta?.saChaosKey || productId,
+            eventType: "attestation_failed",
+            severity: "critical",
+            binaryName: this._sidecarBinaryName || null,
+            binarySha256: this._sidecarBinarySha256 || null,
+            details: { code: runtime.code, message: runtime.message || "" },
+            dedupKey: `${runtimeMeta?.saChaosKey || productId}:${runtime.code}`,
+          }).catch(() => {});
+        }
         this.activeProduct = null;
         const msg = `Tidak bisa mengambil payload runtime dari server (${runtime.code}): ${runtime.message}`;
         this._pushLog("error", msg);
@@ -852,6 +917,17 @@ class PesEngineService extends EventEmitter {
 
         child.on("exit", (code, signal) => {
           this._pushLog("warn", `Sidecar exited (code=${code}, signal=${signal || "none"})`);
+          if (Number(code) === 22) {
+            reportTamperEvent({
+              product: runtimeMeta?.saChaosKey || productId,
+              eventType: "debugger_detected",
+              severity: "critical",
+              binaryName: this._sidecarBinaryName || null,
+              binarySha256: this._sidecarBinarySha256 || null,
+              details: { exit_code: 22, source: "sidecar_guard" },
+              dedupKey: `${runtimeMeta?.saChaosKey || productId}:exit22`,
+            }).catch(() => {});
+          }
           if (this.sidecarProcess === child) {
             this.sidecarProcess = null;
             this.sidecarPid = null;
@@ -1138,6 +1214,15 @@ class PesEngineService extends EventEmitter {
       return;
     }
 
+    // Broadcast: effect_fired (Downhill sidecar)
+    if (eventType === "effect_fired") {
+      const label = msg.label || msg.action || "effect";
+      const by = msg.sender ? ` dari ${msg.sender}` : "";
+      this._pushLog("effect", `Efek dijalankan: ${label}${by}`, msg);
+      this.emit("effect_fired", msg);
+      return;
+    }
+
     // Status response payload (detect by presence of `attached` or `action === "status"`)
     if (
       msg.action === "status" ||
@@ -1196,7 +1281,7 @@ class PesEngineService extends EventEmitter {
       return {
         ok: false,
         code: "NO_ACTIVE_PRODUCT",
-        message: "Belum ada produk PES aktif. Pilih dan jalankan PES 6, PES 13, atau PES 21 terlebih dahulu.",
+        message: "Belum ada produk sidecar aktif. Pilih dan jalankan game terlebih dahulu.",
       };
     }
 
@@ -1209,12 +1294,13 @@ class PesEngineService extends EventEmitter {
       };
     }
 
-    // Enforce per-game capability matrix (e.g. Control Chaos only on PES 13)
+    // Enforce per-game capability matrix (e.g. Control Chaos only on PES 13, Downhill effects only on Downhill)
     if (!isActionAllowedForProduct(productId, action)) {
+      const productName = PES_PRODUCTS[productId]?.name || productId.toUpperCase();
       return {
         ok: false,
         code: "ACTION_NOT_SUPPORTED",
-        message: `Efek "${action}" tidak tersedia untuk ${PES_PRODUCTS[productId].name}.`,
+        message: `Efek "${action}" tidak tersedia untuk ${productName}.`,
       };
     }
 
@@ -1236,7 +1322,10 @@ class PesEngineService extends EventEmitter {
       ? String(params.card || "none").toLowerCase()
       : "none";
     const durationNum = Number(params.duration ?? 0);
-    const duration = Number.isFinite(durationNum) && durationNum >= 0 ? durationNum : 0;
+    let duration = Number.isFinite(durationNum) && durationNum >= 0 ? durationNum : 0;
+    if (productId === "downhill" && duration > 60) {
+      duration = 60;
+    }
     const value =
       params.value !== undefined && params.value !== null && params.value !== ""
         ? Number(params.value)
@@ -1286,7 +1375,7 @@ class PesEngineService extends EventEmitter {
   setGamePath(productIdRaw, exePath) {
     const productId = normalizePesProductId(productIdRaw || this.activeProduct);
     if (!productId) {
-      return { ok: false, code: "INVALID_PRODUCT", message: "Produk PES tidak valid." };
+      return { ok: false, code: "INVALID_PRODUCT", message: "Produk sidecar tidak valid." };
     }
     const clean = String(exePath || "").trim();
     this.config.gamePaths = {
@@ -1310,6 +1399,10 @@ class PesEngineService extends EventEmitter {
       action: "reload_game",
       ...(p ? { path: p } : {}),
     });
+  }
+
+  reloadMod() {
+    return this.sendEffect({ action: "reload_mod" });
   }
 
   resolveGameExePath(productIdRaw) {
@@ -1341,7 +1434,7 @@ class PesEngineService extends EventEmitter {
     const productId = normalizePesProductId(productIdRaw || this.activeProduct);
     const meta = PES_PRODUCTS[productId];
     if (!productId || !meta) {
-      return { ok: false, code: "INVALID_PRODUCT", message: `Produk PES tidak valid: ${productIdRaw}` };
+      return { ok: false, code: "INVALID_PRODUCT", message: `Produk sidecar tidak valid: ${productIdRaw}` };
     }
 
     if (!pesLicenseService.isProductVerified(productId)) {
